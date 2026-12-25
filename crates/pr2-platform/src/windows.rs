@@ -5,8 +5,7 @@ use raw_window_handle::{
     RawWindowHandle, Win32WindowHandle, WindowHandle, WindowsDisplayHandle,
 };
 use std::num::NonZeroIsize;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
-use windows::Win32::Graphics::Gdi::GetSystemMetrics;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::UI::Shell::{
@@ -15,13 +14,13 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DispatchMessageW, EnumChildWindows, FindWindowExW, FindWindowW, GetCursorPos,
-    GetWindowRect, HWND_BOTTOM, MSG, PM_REMOVE, PeekMessageW, SM_CXSCREEN, SM_CYSCREEN,
-    SMTO_NORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW,
+    GetSystemMetrics, GetWindowRect, HWND_BOTTOM, MSG, PM_REMOVE, PeekMessageW, SM_CXSCREEN,
+    SM_CYSCREEN, SMTO_NORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW,
     SetLayeredWindowAttributes, SetParent, SetWindowPos, ShowWindow, TranslateMessage,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
     LWA_ALPHA, SW_SHOWNOACTIVATE,
 };
-use windows::core::w;
+use windows::core::{BOOL, w};
 
 /// Native Windows 11 (24H2 / 25H2+) desktop wallpaper host.
 /// Uses the raised-desktop hierarchy inside `Progman`:
