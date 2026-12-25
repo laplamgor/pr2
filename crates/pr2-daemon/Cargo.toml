@@ -1,0 +1,16 @@
+[package]
+name = "pr2-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+env_logger.workspace = true
+log.workspace = true
+pollster.workspace = true
+pr2-core.workspace = true
+pr2-platform.workspace = true
+pr2-render.workspace = true
+serde_json.workspace = true
+wgpu.workspace = true

@@ -1,0 +1,3649 @@
+mod depth_manager;
+mod preview;
+mod theme;
+
+use depth_manager::{
+    ModelPresetInfo, format_bytes, open_folder, read_progress_file, scan_models,
+    torch_checkpoints_dir, total_cache_bytes,
+};
+use iced::widget::{
+    Space, button, column, container, image as img, progress_bar, row, scrollable, shader, slider,
+    stack, text, text_input, tooltip,
+};
+use iced::{Alignment, Color, ContentFit, Element, Length, Padding, Subscription, Task, Theme};
+use pr2_core::booru::{
+    AspectFilter, BooruHost, BooruPost, MinResolution, PostFilter, SortOrder,
+    download_image_bytes, fetch_danbooru_autocomplete, fetch_moebooru_tag_summary, fetch_posts,
+};
+use pr2_core::{
+    AppStorage, BrowseHistoryItem, CameraMode, DaemonCommand, DaemonStatus, DepthEncoding,
+    DisplayMode, FreeCamera, InfillMode, LayerAsset, ParallaxCamera, ProjectionMode, RenderParams,
+    SceneAsset, SearchHistoryItem, SmartAlbum, SplatTech, TagSuggestion, ThumbDiskCache,
+    WallpaperHistoryItem, build_demo_scene, demo_scene_dir, ipc_endpoint, load_layer_pair,
+    scenes_dir,
+};
+use preview::PreviewProgram;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavPage {
+    Studio,
+    Favorites,
+    BrowseHistory,
+    WallpaperHistory,
+    Board(BooruHost),
+    Settings,
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    Navigate(NavPage),
+    ToggleSidebar,
+    ToggleInspector,
+    ToggleHud,
+    ToggleInfoPanel,
+    ToggleFilters,
+    ToggleSearchHistoryStrip,
+    WindowResized(f32, f32),
+    CursorMoved(iced::Point),
+    MousePressed(iced::mouse::Button),
+    MouseReleased(iced::mouse::Button),
+    MouseScrolled(iced::mouse::ScrollDelta),
+    ModifiersChanged(iced::keyboard::Modifiers),
+    KeyReleased(iced::keyboard::Key),
+    Tick(Instant),
+    KeyPressed(iced::keyboard::Key),
+
+    // Studio Controls
+    SetTech(SplatTech),
+    ToggleProjection,
+    SetProjection(ProjectionMode),
+    ToggleCameraMode,
+    SetCameraMode(CameraMode),
+    ResetFreeCamera,
+    ResetPivot,
+    SetInfill(InfillMode),
+    CycleDisplayMode,
+    SetStrength(f32),
+    SetFocus(f32),
+    SetZoom(f32),
+    SetFov(f32),
+    ApplyEstimatedFov,
+    SetDofStrength(f32),
+    ToggleSsDof,
+    SetSplatScale(f32),
+    SetBreathing(f32),
+    SetTargetFps(u32),
+    LoadDemoScene,
+    PickSinglePair,
+    ApplyToDesktop,
+    StopDaemon,
+    DaemonStatusUpdated(Option<DaemonStatus>),
+    GenerateDepthPro2,
+    DepthPro2Finished {
+        elapsed_secs: f32,
+        bg_paths: Option<(PathBuf, PathBuf)>,
+        fg_paths: Option<(PathBuf, PathBuf)>,
+        result: Result<SceneAsset, String>,
+    },
+    SelectDepthModel(String),
+    DownloadDepthModel(String),
+    DownloadDepthModelDone {
+        model_id: String,
+        result: Result<(), String>,
+    },
+    DeleteDepthModel(PathBuf),
+    RefreshDepthModels,
+    OpenDepthCacheFolder,
+
+    // Booru Grid & Filter Controls
+    SetSearchQuery(String),
+    ApplyTagSuggestion(String),
+    ApplySearchHistory(BooruHost, String),
+    DeleteSearchHistory(i64),
+    ClearSearchHistory,
+    SearchSubmitted,
+    LoadMore,
+    SetGridZoom(f32),
+    ToggleGridAspect,
+    SetAspectFilter(AspectFilter),
+    SetMinRes(MinResolution),
+    SetSortOrder(SortOrder),
+    ToggleCleanWallpaper,
+    CycleRatingMode,
+    PinSmartAlbum,
+    OpenSmartAlbum(SmartAlbum),
+    DeleteSmartAlbum(i64),
+    PostsLoaded {
+        host: BooruHost,
+        page: u32,
+        append: bool,
+        result: Result<Vec<BooruPost>, String>,
+    },
+    ThumbLoaded {
+        key: String,
+        bytes: Option<Vec<u8>>,
+    },
+    TagSummaryLoaded {
+        host: BooruHost,
+        tags: Vec<(String, u8)>,
+    },
+    DanbooruSuggestLoaded(Vec<(String, u8)>),
+
+    // Browse History
+    TogglePauseHistory,
+    ClearBrowseHistory,
+
+    // Wallpaper History
+    RestoreWallpaper(WallpaperHistoryItem, bool), // (item, also_apply_desktop)
+    UndoPreviousWallpaper,
+    DeleteWallpaperHistory(i64),
+    ClearWallpaperHistory,
+
+    // Detail Lightbox Controls
+    OpenDetail(BooruPost),
+    CloseDetail,
+    StepDetail(i32),
+    FullImageLoaded {
+        key: String,
+        bytes: Option<Vec<u8>>,
+    },
+    ToggleFavorite(BooruPost),
+    SaveOriginal(BooruPost),
+    SaveOriginalDone(Result<String, String>),
+    SearchByTag(String),
+    OpenPostInStudio(BooruPost),
+    StudioImageReady {
+        title: String,
+        result: Result<SceneAsset, String>,
+    },
+}
+
+struct Pr2App {
+    storage: AppStorage,
+    thumb_cache: ThumbDiskCache,
+
+    // Window & Navigation
+    nav: NavPage,
+    sidebar_open: bool,
+    inspector_open: bool,
+    hud_visible: bool,
+    info_open: bool,
+    filters_open: bool,
+    show_search_history: bool,
+    history_paused: bool,
+    win_size: (f32, f32),
+
+    // 3D Studio
+    scene: Arc<SceneAsset>,
+    scene_version: u64,
+    bg_paths: Option<(PathBuf, PathBuf)>,
+    fg_paths: Option<(PathBuf, PathBuf)>,
+    params: RenderParams,
+    camera: ParallaxCamera,
+    free_cam: FreeCamera,
+    drag_button: Option<iced::mouse::Button>,
+    last_cursor: Option<iced::Point>,
+    shift_down: bool,
+    held_keys: HashSet<String>,
+    last_tick: Instant,
+    gpu_frame_counter: Arc<AtomicU32>,
+    fps_sample_at: Instant,
+    measured_fps: f32,
+    status_toast: String,
+    daemon_status: Option<DaemonStatus>,
+    depth_pro2_running: bool,
+    selected_depth_model: String,
+    depth_models: Vec<ModelPresetInfo>,
+    depth_progress: f32,
+    depth_stage: String,
+    depth_started_at: Option<Instant>,
+    depth_progress_file: Option<PathBuf>,
+    downloading_model: Option<String>,
+    spinner_frame: usize,
+
+    // Booru Browser & Photos Grid
+    search_query: String,
+    filter: PostFilter,
+    posts: Vec<BooruPost>,
+    current_host: BooruHost,
+    current_page: u32,
+    loading_posts: bool,
+    booru_error: Option<String>,
+    grid_zoom: f32,    // 3.0..=7.0 columns
+    grid_square: bool, // Crop (Cover) vs Justified Masonry
+    thumbs: HashMap<String, img::Handle>,
+    inflight_thumbs: HashSet<String>,
+    tag_suggestions: Vec<TagSuggestion>,
+    tag_sync_started: HashSet<String>,
+
+    // Persisted Local Collections
+    favorites: Vec<BooruPost>,
+    browse_history: Vec<BrowseHistoryItem>,
+    search_history: Vec<SearchHistoryItem>,
+    wallpaper_history: Vec<WallpaperHistoryItem>,
+    smart_albums: Vec<SmartAlbum>,
+    wp_thumbs: HashMap<i64, img::Handle>,
+
+    // Lightbox Detail
+    selected_post: Option<BooruPost>,
+    full_images: HashMap<String, img::Handle>,
+    full_raw_bytes: HashMap<String, Vec<u8>>,
+    loading_full: bool,
+}
+
+fn default_demo_paths() -> (Option<(PathBuf, PathBuf)>, Option<(PathBuf, PathBuf)>) {
+    if let Some(dir) = demo_scene_dir() {
+        let c = dir.join("color.png");
+        let d = dir.join("depth.png");
+        let bg = (c.is_file() && d.is_file()).then_some((c, d));
+        return (bg, None);
+    }
+    (None, None)
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn history_bucket(viewed_at: i64, now: i64) -> &'static str {
+    let diff = (now - viewed_at).max(0);
+    if diff < 86_400 {
+        "Today"
+    } else if diff < 86_400 * 2 {
+        "Yesterday"
+    } else if diff < 86_400 * 7 {
+        "This Week"
+    } else {
+        "Earlier"
+    }
+}
+
+fn format_age(ts: i64, now: i64) -> String {
+    let diff = (now - ts).max(0);
+    if diff < 60 {
+        "just now".into()
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3600)
+    } else {
+        format!("{}d ago", diff / 86_400)
+    }
+}
+
+fn load_wp_thumbs(items: &[WallpaperHistoryItem]) -> HashMap<i64, img::Handle> {
+    let mut map = HashMap::new();
+    for item in items {
+        if let Some(path) = &item.thumb_path {
+            if let Ok(bytes) = std::fs::read(path) {
+                map.insert(item.id, img::Handle::from_bytes(bytes));
+            }
+        }
+    }
+    map
+}
+
+fn snapshot_scene_for_history(
+    scene: &SceneAsset,
+    bg_paths: &Option<(PathBuf, PathBuf)>,
+    fg_paths: &Option<(PathBuf, PathBuf)>,
+    params: RenderParams,
+) -> anyhow::Result<WallpaperHistoryItem> {
+    let ts = now_unix();
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let dir = scenes_dir().join(format!("wp_{ms}"));
+    std::fs::create_dir_all(&dir)?;
+
+    let mut saved_bg = None;
+    let mut saved_fg = None;
+
+    if let (Some((bc, bd)), true) = (bg_paths, scene.layers.len() >= 2 || fg_paths.is_none()) {
+        let out_c = dir.join("bg_color.png");
+        let out_d = dir.join("bg_depth.png");
+        let _ = std::fs::copy(bc, &out_c);
+        let _ = std::fs::copy(bd, &out_d);
+        if out_c.is_file() && out_d.is_file() {
+            saved_bg = Some((out_c, out_d));
+        }
+    } else if let Some(l0) = scene.layers.first() {
+        let out_c = dir.join("bg_color.png");
+        let out_d = dir.join("bg_depth.png");
+        if let Some(img) = image::RgbaImage::from_raw(l0.width, l0.height, l0.color_rgba.clone()) {
+            img.save(&out_c)?;
+        }
+        if let Some(dimg) =
+            image::RgbaImage::from_raw(l0.width, l0.height, l0.depth_rg16.clone())
+        {
+            dimg.save(&out_d)?;
+        }
+        saved_bg = Some((out_c, out_d));
+    }
+
+    if let Some((fc, fd)) = fg_paths {
+        let out_c = dir.join("fg_color.png");
+        let out_d = dir.join("fg_depth.png");
+        let _ = std::fs::copy(fc, &out_c);
+        let _ = std::fs::copy(fd, &out_d);
+        if out_c.is_file() && out_d.is_file() {
+            saved_fg = Some((out_c, out_d));
+        }
+    }
+
+    // Generate compact preview thumbnail for Wallpaper History grid.
+    let thumb_path = if let Some(base) = scene.layers.first() {
+        if let Some(rgba) =
+            image::RgbaImage::from_raw(base.width, base.height, base.color_rgba.clone())
+        {
+            let thumb = image::DynamicImage::ImageRgba8(rgba).resize(
+                480,
+                270,
+                image::imageops::FilterType::Triangle,
+            );
+            let tp = dir.join("preview.jpg");
+            let _ = thumb.to_rgb8().save(&tp);
+            tp.is_file().then_some(tp)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(WallpaperHistoryItem {
+        id: 0,
+        applied_at: ts,
+        title: scene.name.clone(),
+        bg_color: saved_bg.as_ref().map(|(c, _)| c.clone()),
+        bg_depth: saved_bg.as_ref().map(|(_, d)| d.clone()),
+        fg_color: saved_fg.as_ref().map(|(c, _)| c.clone()),
+        fg_depth: saved_fg.as_ref().map(|(_, d)| d.clone()),
+        thumb_path,
+        params,
+    })
+}
+
+impl Pr2App {
+    fn new() -> (Self, Task<Message>) {
+        let storage = AppStorage::open_default()
+            .unwrap_or_else(|_| AppStorage::open_in_memory().expect("in-memory SQLite"));
+        let thumb_cache = ThumbDiskCache::default();
+        thumb_cache.prune_if_needed();
+
+        let favorites = storage.list_favorites();
+        let browse_history = storage.list_browse_history(120);
+        let search_history = storage.list_search_history(24);
+        let wallpaper_history = storage.list_wallpaper_history(60);
+        let smart_albums = storage.list_smart_albums();
+        let wp_thumbs = load_wp_thumbs(&wallpaper_history);
+        let depth_models = scan_models();
+
+        let scene = Arc::new(build_demo_scene());
+        let (bg_paths, fg_paths) = default_demo_paths();
+        let summary = format!(
+            "{} · {} layers · {}×{}",
+            scene.name,
+            scene.layers.len(),
+            scene.layers.first().map(|l| l.width).unwrap_or(0),
+            scene.layers.first().map(|l| l.height).unwrap_or(0),
+        );
+
+        (
+            Self {
+                storage,
+                thumb_cache,
+                nav: NavPage::Studio,
+                sidebar_open: true,
+                inspector_open: true,
+                hud_visible: true,
+                info_open: true,
+                filters_open: false,
+                show_search_history: false,
+                history_paused: false,
+                win_size: (1360.0, 820.0),
+                scene,
+                scene_version: 1,
+                bg_paths,
+                fg_paths,
+                params: RenderParams::default(),
+                camera: ParallaxCamera::default(),
+                free_cam: FreeCamera::default(),
+                drag_button: None,
+                last_cursor: None,
+                shift_down: false,
+                held_keys: HashSet::new(),
+                last_tick: Instant::now(),
+                gpu_frame_counter: Arc::new(AtomicU32::new(0)),
+                fps_sample_at: Instant::now(),
+                measured_fps: 0.0,
+                status_toast: summary,
+                daemon_status: None,
+                depth_pro2_running: false,
+                selected_depth_model: "depthpro2-h".to_string(),
+                depth_models,
+                depth_progress: 0.0,
+                depth_stage: String::new(),
+                depth_started_at: None,
+                depth_progress_file: None,
+                downloading_model: None,
+                spinner_frame: 0,
+                search_query: String::new(),
+                filter: PostFilter::default(),
+                posts: Vec::new(),
+                current_host: BooruHost::Yandere,
+                current_page: 1,
+                loading_posts: false,
+                booru_error: None,
+                grid_zoom: 4.5,
+                grid_square: true,
+                thumbs: HashMap::new(),
+                inflight_thumbs: HashSet::new(),
+                tag_suggestions: Vec::new(),
+                tag_sync_started: HashSet::new(),
+                favorites,
+                browse_history,
+                search_history,
+                wallpaper_history,
+                smart_albums,
+                wp_thumbs,
+                selected_post: None,
+                full_images: HashMap::new(),
+                full_raw_bytes: HashMap::new(),
+                loading_full: false,
+            },
+            Task::perform(query_daemon_status(), Message::DaemonStatusUpdated),
+        )
+    }
+
+    fn reload_history_lists(&mut self) {
+        self.favorites = self.storage.list_favorites();
+        self.browse_history = self.storage.list_browse_history(120);
+        self.search_history = self.storage.list_search_history(24);
+        self.wallpaper_history = self.storage.list_wallpaper_history(60);
+        self.smart_albums = self.storage.list_smart_albums();
+    }
+
+    fn maybe_sync_tags(&mut self, host: BooruHost) -> Task<Message> {
+        if matches!(host, BooruHost::Danbooru) {
+            return Task::none();
+        }
+        let slug = host.slug().to_string();
+        if self.tag_sync_started.contains(&slug) || self.storage.tag_count(host) > 0 {
+            return Task::none();
+        }
+        self.tag_sync_started.insert(slug);
+        Task::perform(
+            async move {
+                fetch_moebooru_tag_summary(host)
+                    .await
+                    .unwrap_or_default()
+            },
+            move |tags| Message::TagSummaryLoaded { host, tags },
+        )
+    }
+
+    fn fetch_board_task(&mut self, host: BooruHost, page: u32, append: bool) -> Task<Message> {
+        self.loading_posts = true;
+        self.booru_error = None;
+        self.current_host = host;
+        self.current_page = page;
+        let query = self.search_query.clone();
+        let filter = self.filter.clone();
+        let fetch_task = Task::perform(
+            async move {
+                fetch_posts(host, &query, page, 30, &filter)
+                    .await
+                    .map_err(|e| format!("{e:#}"))
+            },
+            move |result| Message::PostsLoaded {
+                host,
+                page,
+                append,
+                result,
+            },
+        );
+        let sync_task = self.maybe_sync_tags(host);
+        Task::batch([fetch_task, sync_task])
+    }
+
+    fn spawn_thumb_tasks(&mut self, posts: &[BooruPost]) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for post in posts {
+            let key = post.cache_key();
+            if self.thumbs.contains_key(&key) || self.inflight_thumbs.contains(&key) {
+                continue;
+            }
+            // Instant disk-cache hit!
+            if let Some(bytes) = self.thumb_cache.get(&key) {
+                self.thumbs.insert(key, img::Handle::from_bytes(bytes));
+                continue;
+            }
+            let url = post.best_thumb_url().to_string();
+            if url.is_empty() {
+                continue;
+            }
+            self.inflight_thumbs.insert(key.clone());
+            let key_ret = key.clone();
+            let host = post.host;
+            let cache = self.thumb_cache.clone();
+            tasks.push(Task::perform(
+                async move {
+                    let bytes = download_image_bytes(&url, host).await.ok()?;
+                    cache.put(&key, &bytes);
+                    Some(bytes)
+                },
+                move |bytes| Message::ThumbLoaded {
+                    key: key_ret,
+                    bytes,
+                },
+            ));
+        }
+        Task::batch(tasks)
+    }
+
+    fn apply_current_scene_to_desktop(&mut self) -> Task<Message> {
+        // Persist a permanent snapshot into Wallpaper History!
+        if let Ok(snap) = snapshot_scene_for_history(
+            &self.scene,
+            &self.bg_paths,
+            &self.fg_paths,
+            self.params,
+        ) {
+            if let Ok(id) = self.storage.record_wallpaper(&snap) {
+                if let Some(tp) = &snap.thumb_path {
+                    if let Ok(bytes) = std::fs::read(tp) {
+                        self.wp_thumbs.insert(id, img::Handle::from_bytes(bytes));
+                    }
+                }
+                self.wallpaper_history = self.storage.list_wallpaper_history(60);
+            }
+        }
+
+        let cmd = if self.bg_paths.is_some() || self.fg_paths.is_some() {
+            DaemonCommand::SetScenePair {
+                bg_color: self.bg_paths.as_ref().map(|(c, _)| c.clone()),
+                bg_depth: self.bg_paths.as_ref().map(|(_, d)| d.clone()),
+                fg_color: self.fg_paths.as_ref().map(|(c, _)| c.clone()),
+                fg_depth: self.fg_paths.as_ref().map(|(_, d)| d.clone()),
+                encoding: DepthEncoding::Auto,
+                params: self.params,
+            }
+        } else {
+            DaemonCommand::SetDemoScene {
+                params: self.params,
+            }
+        };
+
+        if send_ipc_command(&cmd).is_ok() {
+            self.status_toast = "Updated live desktop wallpaper & saved to history".to_string();
+        } else {
+            match self.spawn_daemon() {
+                Ok(()) => self.status_toast = "Started pr2-daemon on desktop".to_string(),
+                Err(e) => self.status_toast = format!("Launch failed: {e}"),
+            }
+        }
+        Task::perform(query_daemon_status(), Message::DaemonStatusUpdated)
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Navigate(page) => {
+                self.nav = page;
+                self.selected_post = None;
+                match page {
+                    NavPage::Studio => Task::none(),
+                    NavPage::Favorites => {
+                        let favs = self.favorites.clone();
+                        self.spawn_thumb_tasks(&favs)
+                    }
+                    NavPage::BrowseHistory => {
+                        self.browse_history = self.storage.list_browse_history(120);
+                        let posts: Vec<BooruPost> =
+                            self.browse_history.iter().map(|i| i.post.clone()).collect();
+                        self.spawn_thumb_tasks(&posts)
+                    }
+                    NavPage::WallpaperHistory => {
+                        self.wallpaper_history = self.storage.list_wallpaper_history(60);
+                        self.wp_thumbs = load_wp_thumbs(&self.wallpaper_history);
+                        Task::none()
+                    }
+                    NavPage::Board(host) => {
+                        if self.current_host != host || self.posts.is_empty() {
+                            self.posts.clear();
+                            self.fetch_board_task(host, 1, false)
+                        } else {
+                            self.maybe_sync_tags(host)
+                        }
+                    }
+                    NavPage::Settings => {
+                        self.depth_models = scan_models();
+                        Task::none()
+                    }
+                }
+            }
+            Message::ToggleSidebar => {
+                self.sidebar_open = !self.sidebar_open;
+                Task::none()
+            }
+            Message::ToggleInspector => {
+                self.inspector_open = !self.inspector_open;
+                Task::none()
+            }
+            Message::ToggleHud => {
+                self.hud_visible = !self.hud_visible;
+                Task::none()
+            }
+            Message::ToggleInfoPanel => {
+                self.info_open = !self.info_open;
+                Task::none()
+            }
+            Message::ToggleFilters => {
+                self.filters_open = !self.filters_open;
+                Task::none()
+            }
+            Message::ToggleSearchHistoryStrip => {
+                self.show_search_history = !self.show_search_history;
+                Task::none()
+            }
+            Message::WindowResized(w, h) => {
+                self.win_size = (w.max(320.0), h.max(240.0));
+                Task::none()
+            }
+            Message::CursorMoved(pt) => {
+                if self.params.camera_mode == CameraMode::Free3D && self.nav == NavPage::Studio {
+                    if let (Some(btn), Some(prev)) = (self.drag_button, self.last_cursor) {
+                        let dx = pt.x - prev.x;
+                        let dy = pt.y - prev.y;
+                        if btn == iced::mouse::Button::Right
+                            || btn == iced::mouse::Button::Middle
+                            || (btn == iced::mouse::Button::Left && self.shift_down)
+                        {
+                            self.free_cam.pan(dx, dy);
+                        } else if btn == iced::mouse::Button::Left {
+                            self.free_cam.orbit(-dx * 0.006, dy * 0.006);
+                        }
+                    }
+                    self.last_cursor = Some(pt);
+                    return Task::none();
+                }
+                self.last_cursor = Some(pt);
+                let (w, h) = self.win_size;
+                let nx = (pt.x / w) * 2.0 - 1.0;
+                let ny = (pt.y / h) * 2.0 - 1.0;
+                self.camera.set_target(nx, ny);
+                let now = Instant::now();
+                let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.05);
+                self.last_tick = now;
+                self.camera.step(dt, self.params.breathing);
+                Task::none()
+            }
+            Message::MousePressed(btn) => {
+                if self.nav == NavPage::Studio && !self.depth_pro2_running {
+                    if self.params.camera_mode == CameraMode::Free3D {
+                        self.drag_button = Some(btn);
+                    } else if btn == iced::mouse::Button::Left {
+                        if let Some(pt) = self.last_cursor {
+                            let (win_w, win_h) = (self.win_size.0.max(1.0), self.win_size.1.max(1.0));
+                            let canvas_aspect = win_w / win_h;
+                            let tex_aspect = self
+                                .scene
+                                .layers
+                                .first()
+                                .filter(|l| l.height > 0)
+                                .map(|l| l.width as f32 / l.height as f32)
+                                .unwrap_or(16.0 / 9.0);
+                            let nx = (pt.x / win_w) - 0.5;
+                            let ny = (pt.y / win_h) - 0.5;
+                            let (u, v) = if canvas_aspect > tex_aspect {
+                                (0.5 + nx, 0.5 + ny * (tex_aspect / canvas_aspect))
+                            } else {
+                                (0.5 + nx * (canvas_aspect / tex_aspect), 0.5 + ny)
+                            };
+                            self.params.pivot_uv = [u.clamp(0.02, 0.98), v.clamp(0.02, 0.98)];
+                            if let Some(d) = self.scene.sample_depth_at_uv(u, v) {
+                                self.params.focus = d;
+                            }
+                            self.push_live_params();
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::MouseReleased(btn) => {
+                if self.drag_button == Some(btn) {
+                    self.drag_button = None;
+                }
+                Task::none()
+            }
+            Message::MouseScrolled(delta) => {
+                if self.nav == NavPage::Studio && self.params.camera_mode == CameraMode::Free3D {
+                    let dy = match delta {
+                        iced::mouse::ScrollDelta::Lines { y, .. } => y * 0.09,
+                        iced::mouse::ScrollDelta::Pixels { y, .. } => y * 0.002,
+                    };
+                    self.free_cam.dolly(-dy);
+                }
+                Task::none()
+            }
+            Message::ModifiersChanged(mods) => {
+                self.shift_down = mods.shift();
+                Task::none()
+            }
+            Message::KeyReleased(key) => {
+                if let iced::keyboard::Key::Character(ref c) = key {
+                    self.held_keys.remove(&c.to_ascii_lowercase());
+                }
+                Task::none()
+            }
+            Message::Tick(now) => {
+                let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.1);
+                self.last_tick = now;
+                if self.nav == NavPage::Studio {
+                    if self.params.camera_mode == CameraMode::Free3D {
+                        let fwd = (self.held_keys.contains("w") as i32
+                            - self.held_keys.contains("s") as i32) as f32;
+                        let right = (self.held_keys.contains("d") as i32
+                            - self.held_keys.contains("a") as i32) as f32;
+                        let up = (self.held_keys.contains("e") as i32
+                            - self.held_keys.contains("q") as i32) as f32;
+                        if fwd != 0.0 || right != 0.0 || up != 0.0 {
+                            self.free_cam.fly(fwd, right, up, dt);
+                        }
+                    } else {
+                        self.camera.step(dt, self.params.breathing);
+                    }
+                    let elapsed = now.duration_since(self.fps_sample_at).as_secs_f32();
+                    if elapsed >= 0.35 {
+                        let frames = self.gpu_frame_counter.swap(0, Ordering::Relaxed);
+                        self.measured_fps = frames as f32 / elapsed;
+                        self.fps_sample_at = now;
+                    }
+                }
+                if self.depth_pro2_running || self.downloading_model.is_some() {
+                    self.spinner_frame = self.spinner_frame.wrapping_add(1);
+                    if let Some(pf) = &self.depth_progress_file {
+                        if let Some((pct, stage)) = read_progress_file(pf) {
+                            self.depth_progress = pct;
+                            self.depth_stage = stage;
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::KeyPressed(key) => {
+                use iced::keyboard::Key;
+                use iced::keyboard::key::Named;
+                if let Key::Character(ref c) = key {
+                    self.held_keys.insert(c.to_ascii_lowercase());
+                }
+                match key {
+                    Key::Named(Named::Escape) => {
+                        if self.selected_post.is_some() {
+                            self.selected_post = None;
+                        } else if !self.hud_visible {
+                            self.hud_visible = true;
+                        }
+                        Task::none()
+                    }
+                    Key::Named(Named::ArrowLeft) if self.selected_post.is_some() => {
+                        self.update(Message::StepDetail(-1))
+                    }
+                    Key::Named(Named::ArrowRight) if self.selected_post.is_some() => {
+                        self.update(Message::StepDetail(1))
+                    }
+                    Key::Named(Named::Space) if self.selected_post.is_some() => {
+                        let p = self.selected_post.clone().unwrap();
+                        self.update(Message::OpenPostInStudio(p))
+                    }
+                    Key::Character(ref c) if self.selected_post.is_some() && c.eq_ignore_ascii_case("f") => {
+                        let p = self.selected_post.clone().unwrap();
+                        self.update(Message::ToggleFavorite(p))
+                    }
+                    Key::Character(ref c) if self.nav == NavPage::Studio => {
+                        match c.to_ascii_lowercase().as_str() {
+                            "1" => self.update(Message::SetTech(SplatTech::MeshHybrid)),
+                            "2" => self.update(Message::SetTech(SplatTech::Ewa3dgs)),
+                            "3" => self.update(Message::SetTech(SplatTech::Surfel2dgs)),
+                            "p" => self.update(Message::ToggleProjection),
+                            "v" => self.update(Message::ToggleCameraMode),
+                            "r" => {
+                                if self.params.camera_mode == CameraMode::Free3D {
+                                    self.update(Message::ResetFreeCamera)
+                                } else {
+                                    self.update(Message::ResetPivot)
+                                }
+                            }
+                            _ => Task::none(),
+                        }
+                    }
+                    _ => Task::none(),
+                }
+            }
+            Message::SetTech(tech) => {
+                self.params.tech = tech;
+                self.push_live_params();
+                Task::none()
+            }
+            Message::ToggleProjection => {
+                self.params.projection = match self.params.projection {
+                    ProjectionMode::Perspective => ProjectionMode::Orthographic,
+                    ProjectionMode::Orthographic => ProjectionMode::Perspective,
+                };
+                self.push_live_params();
+                Task::none()
+            }
+            Message::SetProjection(proj) => {
+                self.params.projection = proj;
+                self.push_live_params();
+                Task::none()
+            }
+            Message::ToggleCameraMode => {
+                self.params.camera_mode = match self.params.camera_mode {
+                    CameraMode::Wallpaper => CameraMode::Free3D,
+                    CameraMode::Free3D => CameraMode::Wallpaper,
+                };
+                self.drag_button = None;
+                self.held_keys.clear();
+                Task::none()
+            }
+            Message::SetCameraMode(mode) => {
+                self.params.camera_mode = mode;
+                self.drag_button = None;
+                self.held_keys.clear();
+                Task::none()
+            }
+            Message::ResetFreeCamera => {
+                self.free_cam.reset();
+                Task::none()
+            }
+            Message::ResetPivot => {
+                self.params.pivot_uv = [0.5, 0.5];
+                self.params.focus = 0.5;
+                self.push_live_params();
+                Task::none()
+            }
+            Message::SetInfill(infill) => {
+                self.params.infill = infill;
+                self.push_live_params();
+                Task::none()
+            }
+            Message::CycleDisplayMode => {
+                self.params.display_mode = match self.params.display_mode {
+                    DisplayMode::Color => DisplayMode::Depth,
+                    DisplayMode::Depth => DisplayMode::Normals,
+                    DisplayMode::Normals => DisplayMode::Color,
+                };
+                self.push_live_params();
+                Task::none()
+            }
+            Message::SetStrength(v) => {
+                self.params.strength = v;
+                self.push_live_params();
+                Task::none()
+            }
+            Message::SetFocus(v) => {
+                self.params.focus = v;
+                self.push_live_params();
+                Task::none()
+            }
+            Message::SetZoom(v) => {
+                self.params.zoom = v;
+                self.push_live_params();
+                Task::none()
+            }
+            Message::SetFov(v) => {
+                self.params.fov_deg = v;
+                self.push_live_params();
+                Task::none()
+            }
+            Message::ApplyEstimatedFov => {
+                if let Some(fov) = self.scene.estimated_fov_deg {
+                    self.params.fov_deg = fov;
+                    self.push_live_params();
+                    self.status_toast = format!("Applied Depth Pro 2 estimated FOV: {fov:.1}°");
+                }
+                Task::none()
+            }
+            Message::SetDofStrength(v) => {
+                self.params.dof_strength = v;
+                self.push_live_params();
+                Task::none()
+            }
+            Message::ToggleSsDof => {
+                self.params.ss_dof = !self.params.ss_dof;
+                self.push_live_params();
+                Task::none()
+            }
+            Message::SetSplatScale(v) => {
+                self.params.splat_scale = v;
+                self.push_live_params();
+                Task::none()
+            }
+            Message::SetBreathing(v) => {
+                self.params.breathing = v;
+                self.push_live_params();
+                Task::none()
+            }
+            Message::SetTargetFps(fps) => {
+                self.params.target_fps = fps;
+                self.push_live_params();
+                Task::none()
+            }
+            Message::LoadDemoScene => {
+                let scene = Arc::new(build_demo_scene());
+                let (bg, fg) = default_demo_paths();
+                self.scene = scene;
+                self.scene_version += 1;
+                self.bg_paths = bg;
+                self.fg_paths = fg;
+                self.status_toast = "Loaded Coastal Overlook (16:9 anime demo)".to_string();
+                let _ = send_ipc_command(&DaemonCommand::SetDemoScene {
+                    params: self.params,
+                });
+                Task::none()
+            }
+            Message::PickSinglePair => {
+                let color = rfd::FileDialog::new()
+                    .set_title("Select Color Image")
+                    .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                    .pick_file();
+                let Some(cpath) = color else {
+                    return Task::none();
+                };
+                let depth = rfd::FileDialog::new()
+                    .set_title("Select Depth Pro 2 Map")
+                    .add_filter("Images", &["png", "webp"])
+                    .pick_file();
+                let Some(dpath) = depth else {
+                    return Task::none();
+                };
+                match load_layer_pair("Custom Layer", &cpath, &dpath, DepthEncoding::Auto, false) {
+                    Ok(layer) => {
+                        let name = cpath
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Custom".into());
+                        self.scene = Arc::new(SceneAsset {
+                            name: name.clone(),
+                            layers: vec![layer],
+                            estimated_fov_deg: None,
+                        });
+                        self.scene_version += 1;
+                        self.bg_paths = Some((cpath, dpath));
+                        self.fg_paths = None;
+                        self.status_toast = format!("Loaded {name}");
+                    }
+                    Err(e) => self.status_toast = format!("Load failed: {e}"),
+                }
+                Task::none()
+            }
+            Message::ApplyToDesktop => self.apply_current_scene_to_desktop(),
+            Message::StopDaemon => {
+                if send_ipc_command(&DaemonCommand::Shutdown).is_ok() {
+                    self.status_toast = "Stopped wallpaper daemon".to_string();
+                }
+                self.daemon_status = None;
+                Task::none()
+            }
+            Message::DaemonStatusUpdated(st) => {
+                self.daemon_status = st;
+                Task::none()
+            }
+            Message::GenerateDepthPro2 => {
+                if self.depth_pro2_running {
+                    return Task::none();
+                }
+                let Some((python, script)) = find_depth_pro2_runner() else {
+                    self.status_toast =
+                        "Depth Pro 2 venv/script not found (.venv & scripts/depth_pro2_export.py)"
+                            .to_string();
+                    return Task::none();
+                };
+                self.depth_pro2_running = true;
+                self.depth_progress = 4.0;
+                self.depth_stage = format!("Starting {}...", self.selected_depth_model);
+                self.depth_started_at = Some(Instant::now());
+                self.status_toast = format!("Running {} on GPU...", self.selected_depth_model);
+
+                let scene_snapshot = Arc::clone(&self.scene);
+                let job_id = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let job_dir = scenes_dir().join(format!("dp2_{job_id}"));
+                let progress_file = job_dir.join("progress.txt");
+                let model_name = self.selected_depth_model.clone();
+                self.depth_progress_file = Some(progress_file.clone());
+
+                Task::perform(
+                    async move {
+                        let t0 = Instant::now();
+                        let res = run_depth_pro2_job(
+                            python,
+                            script,
+                            model_name,
+                            progress_file,
+                            scene_snapshot,
+                            job_dir,
+                        )
+                        .await;
+                        let elapsed_secs = t0.elapsed().as_secs_f32();
+                        match res {
+                            Ok((scene, bg_paths, fg_paths)) => Message::DepthPro2Finished {
+                                elapsed_secs,
+                                bg_paths,
+                                fg_paths,
+                                result: Ok(scene),
+                            },
+                            Err(err) => Message::DepthPro2Finished {
+                                elapsed_secs,
+                                bg_paths: None,
+                                fg_paths: None,
+                                result: Err(format!("{err:#}")),
+                            },
+                        }
+                    },
+                    |msg| msg,
+                )
+            }
+            Message::DepthPro2Finished {
+                elapsed_secs,
+                bg_paths,
+                fg_paths,
+                result,
+            } => {
+                self.depth_pro2_running = false;
+                self.depth_started_at = None;
+                self.depth_progress_file = None;
+                self.depth_progress = 0.0;
+                self.depth_stage.clear();
+                self.depth_models = scan_models();
+                match result {
+                    Ok(scene) => {
+                        let fov_msg = if let Some(fov) = scene.estimated_fov_deg {
+                            self.params.fov_deg = fov;
+                            self.push_live_params();
+                            format!(" · FOV {fov:.1}°")
+                        } else {
+                            String::new()
+                        };
+                        self.scene = Arc::new(scene);
+                        self.scene_version += 1;
+                        self.bg_paths = bg_paths;
+                        self.fg_paths = fg_paths;
+                        self.status_toast = format!(
+                            "{} complete in {elapsed_secs:.1}s{fov_msg}!",
+                            self.selected_depth_model
+                        );
+                    }
+                    Err(e) => self.status_toast = format!("Depth Pro 2 failed: {e}"),
+                }
+                Task::none()
+            }
+            Message::SelectDepthModel(id) => {
+                self.selected_depth_model = id.clone();
+                self.status_toast = format!("Selected depth preset: {id}");
+                Task::none()
+            }
+            Message::DownloadDepthModel(model_id) => {
+                if self.downloading_model.is_some() || self.depth_pro2_running {
+                    return Task::none();
+                }
+                let Some((python, script)) = find_depth_pro2_runner() else {
+                    self.status_toast =
+                        "Depth Pro 2 venv/script not found (.venv & scripts/depth_pro2_export.py)"
+                            .to_string();
+                    return Task::none();
+                };
+                let pf = std::env::temp_dir().join(format!("pr2-dl-{model_id}.txt"));
+                let _ = std::fs::remove_file(&pf);
+                self.downloading_model = Some(model_id.clone());
+                self.depth_progress = 5.0;
+                self.depth_stage = format!("Downloading {model_id}...");
+                self.depth_started_at = Some(Instant::now());
+                self.depth_progress_file = Some(pf.clone());
+                let model_ret = model_id.clone();
+                Task::perform(
+                    async move {
+                        let out = tokio::process::Command::new(&python)
+                            .env("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+                            .arg(&script)
+                            .arg("--download-only")
+                            .arg("--model")
+                            .arg(&model_id)
+                            .arg("--progress-file")
+                            .arg(&pf)
+                            .output()
+                            .await;
+                        match out {
+                            Ok(o) if o.status.success() => Ok(()),
+                            Ok(o) => {
+                                let err = String::from_utf8_lossy(&o.stderr);
+                                Err(err.lines().last().unwrap_or("Download failed").to_string())
+                            }
+                            Err(e) => Err(format!("{e}")),
+                        }
+                    },
+                    move |result| Message::DownloadDepthModelDone {
+                        model_id: model_ret,
+                        result,
+                    },
+                )
+            }
+            Message::DownloadDepthModelDone { model_id, result } => {
+                self.downloading_model = None;
+                self.depth_started_at = None;
+                self.depth_progress_file = None;
+                self.depth_progress = 0.0;
+                self.depth_stage.clear();
+                self.depth_models = scan_models();
+                match result {
+                    Ok(()) => self.status_toast = format!("Downloaded {model_id}"),
+                    Err(e) => self.status_toast = format!("Download failed: {e}"),
+                }
+                Task::none()
+            }
+            Message::DeleteDepthModel(path) => {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        self.depth_models = scan_models();
+                        self.status_toast = format!(
+                            "Deleted {}",
+                            path.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        );
+                    }
+                    Err(e) => self.status_toast = format!("Delete failed: {e}"),
+                }
+                Task::none()
+            }
+            Message::RefreshDepthModels => {
+                self.depth_models = scan_models();
+                Task::none()
+            }
+            Message::OpenDepthCacheFolder => {
+                open_folder(&torch_checkpoints_dir());
+                Task::none()
+            }
+
+            // --- Search, Autocomplete, Filters & Smart Albums ---
+            Message::SetSearchQuery(q) => {
+                self.search_query = q.clone();
+                let last_word = q.split_whitespace().last().unwrap_or("").to_string();
+                let clean = last_word.strip_prefix('-').unwrap_or(&last_word).to_string();
+                if clean.len() < 2 || q.ends_with(' ') {
+                    self.tag_suggestions.clear();
+                    return Task::none();
+                }
+                if self.current_host == BooruHost::Danbooru {
+                    return Task::perform(
+                        async move {
+                            fetch_danbooru_autocomplete(&clean)
+                                .await
+                                .unwrap_or_default()
+                        },
+                        Message::DanbooruSuggestLoaded,
+                    );
+                } else {
+                    self.tag_suggestions =
+                        self.storage.autocomplete_tags(self.current_host, &clean, 8);
+                }
+                Task::none()
+            }
+            Message::ApplyTagSuggestion(tag) => {
+                let mut parts: Vec<String> = self
+                    .search_query
+                    .split_whitespace()
+                    .map(|s| s.to_string())
+                    .collect();
+                if let Some(last) = parts.last_mut() {
+                    let prefix = if last.starts_with('-') { "-" } else { "" };
+                    *last = format!("{prefix}{tag}");
+                } else {
+                    parts.push(tag);
+                }
+                self.search_query = format!("{} ", parts.join(" "));
+                self.tag_suggestions.clear();
+                Task::none()
+            }
+            Message::ApplySearchHistory(host, query) => {
+                self.current_host = host;
+                self.nav = NavPage::Board(host);
+                self.search_query = query;
+                self.show_search_history = false;
+                self.tag_suggestions.clear();
+                self.posts.clear();
+                self.fetch_board_task(host, 1, false)
+            }
+            Message::DeleteSearchHistory(id) => {
+                self.storage.delete_search_history(id);
+                self.search_history = self.storage.list_search_history(24);
+                Task::none()
+            }
+            Message::ClearSearchHistory => {
+                self.storage.clear_search_history();
+                self.search_history.clear();
+                Task::none()
+            }
+            Message::SearchSubmitted => {
+                let host = match self.nav {
+                    NavPage::Board(h) => h,
+                    _ => self.current_host,
+                };
+                self.storage.record_search(host, &self.search_query);
+                self.search_history = self.storage.list_search_history(24);
+                self.tag_suggestions.clear();
+                self.show_search_history = false;
+                self.posts.clear();
+                self.fetch_board_task(host, 1, false)
+            }
+            Message::LoadMore => {
+                let host = self.current_host;
+                let next_page = self.current_page + 1;
+                self.fetch_board_task(host, next_page, true)
+            }
+            Message::SetGridZoom(z) => {
+                self.grid_zoom = z.clamp(3.0, 7.0);
+                Task::none()
+            }
+            Message::ToggleGridAspect => {
+                self.grid_square = !self.grid_square;
+                Task::none()
+            }
+            Message::SetAspectFilter(aspect) => {
+                self.filter.aspect = aspect;
+                self.refetch_if_board()
+            }
+            Message::SetMinRes(min_res) => {
+                self.filter.min_res = min_res;
+                self.refetch_if_board()
+            }
+            Message::SetSortOrder(sort) => {
+                self.filter.sort = sort;
+                self.refetch_if_board()
+            }
+            Message::ToggleCleanWallpaper => {
+                self.filter.clean_wallpaper = !self.filter.clean_wallpaper;
+                self.refetch_if_board()
+            }
+            Message::CycleRatingMode => {
+                if !self.filter.allow_questionable && !self.filter.allow_explicit {
+                    self.filter.allow_questionable = true;
+                } else if self.filter.allow_questionable && !self.filter.allow_explicit {
+                    self.filter.allow_explicit = true;
+                } else {
+                    self.filter.allow_questionable = false;
+                    self.filter.allow_explicit = false;
+                }
+                self.refetch_if_board()
+            }
+            Message::PinSmartAlbum => {
+                let base_name = if self.search_query.trim().is_empty() {
+                    format!(
+                        "{} {}",
+                        self.current_host.label(),
+                        self.filter.sort.label()
+                    )
+                } else {
+                    self.search_query.trim().to_string()
+                };
+                let _ = self.storage.create_smart_album(
+                    &base_name,
+                    self.current_host,
+                    &self.search_query,
+                    &self.filter,
+                );
+                self.smart_albums = self.storage.list_smart_albums();
+                self.status_toast = format!("Pinned Smart Album: {base_name}");
+                Task::none()
+            }
+            Message::OpenSmartAlbum(album) => {
+                self.current_host = album.host;
+                self.nav = NavPage::Board(album.host);
+                self.search_query = album.query;
+                self.filter = album.filter;
+                self.posts.clear();
+                self.fetch_board_task(album.host, 1, false)
+            }
+            Message::DeleteSmartAlbum(id) => {
+                self.storage.delete_smart_album(id);
+                self.smart_albums = self.storage.list_smart_albums();
+                Task::none()
+            }
+            Message::PostsLoaded {
+                host,
+                page,
+                append,
+                result,
+            } => {
+                self.loading_posts = false;
+                if host != self.current_host {
+                    return Task::none();
+                }
+                match result {
+                    Ok(new_posts) => {
+                        let thumb_task = self.spawn_thumb_tasks(&new_posts);
+                        if append {
+                            self.posts.extend(new_posts);
+                        } else {
+                            self.posts = new_posts;
+                        }
+                        self.current_page = page;
+                        thumb_task
+                    }
+                    Err(e) => {
+                        self.booru_error = Some(e);
+                        Task::none()
+                    }
+                }
+            }
+            Message::ThumbLoaded { key, bytes } => {
+                self.inflight_thumbs.remove(&key);
+                if let Some(data) = bytes {
+                    self.thumbs.insert(key, img::Handle::from_bytes(data));
+                }
+                Task::none()
+            }
+            Message::TagSummaryLoaded { host, tags } => {
+                if !tags.is_empty() {
+                    let _ = self.storage.replace_tags(host, &tags);
+                }
+                Task::none()
+            }
+            Message::DanbooruSuggestLoaded(items) => {
+                self.tag_suggestions = items
+                    .into_iter()
+                    .map(|(name, tag_type)| TagSuggestion { name, tag_type })
+                    .collect();
+                Task::none()
+            }
+
+            // --- Browse History ---
+            Message::TogglePauseHistory => {
+                self.history_paused = !self.history_paused;
+                Task::none()
+            }
+            Message::ClearBrowseHistory => {
+                self.storage.clear_browse_history();
+                self.browse_history.clear();
+                Task::none()
+            }
+
+            // --- Wallpaper History ---
+            Message::RestoreWallpaper(item, apply_desktop) => {
+                let mut layers = Vec::new();
+                if let (Some(c), Some(d)) = (&item.bg_color, &item.bg_depth) {
+                    if let Ok(l) = load_layer_pair("Background", c, d, DepthEncoding::Auto, false) {
+                        layers.push(l);
+                    }
+                }
+                if let (Some(c), Some(d)) = (&item.fg_color, &item.fg_depth) {
+                    let is_fg = !layers.is_empty();
+                    if let Ok(l) = load_layer_pair("Foreground", c, d, DepthEncoding::Auto, is_fg) {
+                        layers.push(l);
+                    }
+                }
+                if layers.is_empty() {
+                    self.status_toast = "Saved wallpaper files no longer exist on disk".into();
+                    return Task::none();
+                }
+                self.scene = Arc::new(SceneAsset {
+                    name: item.title.clone(),
+                    layers,
+                    estimated_fov_deg: None,
+                });
+                self.scene_version += 1;
+                self.bg_paths = item.bg_color.zip(item.bg_depth);
+                self.fg_paths = item.fg_color.zip(item.fg_depth);
+                self.params = item.params;
+                if apply_desktop {
+                    return self.apply_current_scene_to_desktop();
+                } else {
+                    self.nav = NavPage::Studio;
+                    self.status_toast = format!("Restored '{}' to Studio", item.title);
+                }
+                Task::none()
+            }
+            Message::UndoPreviousWallpaper => {
+                if self.wallpaper_history.len() >= 2 {
+                    let prev = self.wallpaper_history[1].clone();
+                    return self.update(Message::RestoreWallpaper(prev, true));
+                } else {
+                    self.status_toast = "No previous wallpaper to undo to".into();
+                }
+                Task::none()
+            }
+            Message::DeleteWallpaperHistory(id) => {
+                self.storage.delete_wallpaper_history(id);
+                self.wp_thumbs.remove(&id);
+                self.wallpaper_history = self.storage.list_wallpaper_history(60);
+                Task::none()
+            }
+            Message::ClearWallpaperHistory => {
+                self.storage.clear_wallpaper_history();
+                self.wp_thumbs.clear();
+                self.wallpaper_history.clear();
+                Task::none()
+            }
+
+            // --- Lightbox Detail ---
+            Message::OpenDetail(post) => {
+                if !self.history_paused {
+                    self.storage.record_browse(&post);
+                    self.browse_history = self.storage.list_browse_history(120);
+                }
+                let key = post.cache_key();
+                self.selected_post = Some(post.clone());
+                if self.full_images.contains_key(&key) {
+                    self.loading_full = false;
+                    return Task::none();
+                }
+                let url = post.best_view_url().to_string();
+                let host = post.host;
+                self.loading_full = true;
+                Task::perform(
+                    async move { download_image_bytes(&url, host).await.ok() },
+                    move |bytes| Message::FullImageLoaded {
+                        key: key.clone(),
+                        bytes,
+                    },
+                )
+            }
+            Message::CloseDetail => {
+                self.selected_post = None;
+                Task::none()
+            }
+            Message::StepDetail(delta) => {
+                let list = self.active_detail_list();
+                if let Some(cur) = &self.selected_post {
+                    if let Some(idx) = list.iter().position(|p| p.id == cur.id && p.host == cur.host)
+                    {
+                        let next_idx =
+                            (idx as i32 + delta).clamp(0, list.len() as i32 - 1) as usize;
+                        if next_idx != idx {
+                            let next_post = list[next_idx].clone();
+                            return self.update(Message::OpenDetail(next_post));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::FullImageLoaded { key, bytes } => {
+                self.loading_full = false;
+                if let Some(data) = bytes {
+                    self.full_images
+                        .insert(key.clone(), img::Handle::from_bytes(data.clone()));
+                    self.full_raw_bytes.insert(key, data);
+                }
+                Task::none()
+            }
+            Message::ToggleFavorite(post) => {
+                self.storage.toggle_favorite(&post);
+                self.reload_history_lists();
+                Task::none()
+            }
+            Message::SaveOriginal(post) => {
+                let url = post.best_download_url().to_string();
+                let ext = url
+                    .rsplit('.')
+                    .next()
+                    .and_then(|e| e.split('?').next())
+                    .filter(|e| e.len() <= 4)
+                    .unwrap_or("png");
+                let Some(dest) = rfd::FileDialog::new()
+                    .set_file_name(format!("{}_{}.{}", post.host.slug(), post.id, ext))
+                    .save_file()
+                else {
+                    return Task::none();
+                };
+                let host = post.host;
+                Task::perform(
+                    async move {
+                        let bytes = download_image_bytes(&url, host)
+                            .await
+                            .map_err(|e| format!("{e:#}"))?;
+                        std::fs::write(&dest, bytes).map_err(|e| format!("{e}"))?;
+                        Ok(dest.to_string_lossy().into_owned())
+                    },
+                    Message::SaveOriginalDone,
+                )
+            }
+            Message::SaveOriginalDone(res) => {
+                match res {
+                    Ok(p) => self.status_toast = format!("Saved original to {p}"),
+                    Err(e) => self.status_toast = format!("Save failed: {e}"),
+                }
+                Task::none()
+            }
+            Message::SearchByTag(tag) => {
+                self.search_query = tag.clone();
+                self.selected_post = None;
+                let host = self.current_host;
+                self.storage.record_search(host, &tag);
+                self.search_history = self.storage.list_search_history(24);
+                self.nav = NavPage::Board(host);
+                self.posts.clear();
+                self.fetch_board_task(host, 1, false)
+            }
+            Message::OpenPostInStudio(post) => {
+                let key = post.cache_key();
+                let title = format!("{} #{}", post.host.label(), post.id);
+                let cached = self.full_raw_bytes.get(&key).cloned();
+                let url = post.best_view_url().to_string();
+                let host = post.host;
+                self.status_toast = format!("Preparing 3D relief for {title}...");
+                self.nav = NavPage::Studio;
+                self.selected_post = None;
+                let title_ret = title.clone();
+                Task::perform(
+                    async move {
+                        let bytes = match cached {
+                            Some(b) => b,
+                            None => download_image_bytes(&url, host)
+                                .await
+                                .map_err(|e| format!("{e:#}"))?,
+                        };
+                        let img = image::load_from_memory(&bytes)
+                            .map_err(|e| format!("Decode failed: {e}"))?
+                            .resize(1600, 1000, image::imageops::FilterType::Triangle)
+                            .to_rgba8();
+                        let (w, h) = img.dimensions();
+                        let raw = img.into_raw();
+                        Ok(SceneAsset {
+                            name: title,
+                            layers: vec![LayerAsset::from_flat_image(
+                                "Booru Artwork",
+                                w,
+                                h,
+                                raw,
+                            )],
+                            estimated_fov_deg: None,
+                        })
+                    },
+                    move |result| Message::StudioImageReady {
+                        title: title_ret,
+                        result,
+                    },
+                )
+            }
+            Message::StudioImageReady { title, result } => {
+                match result {
+                    Ok(scene) => {
+                        self.scene = Arc::new(scene);
+                        self.scene_version += 1;
+                        self.bg_paths = None;
+                        self.fg_paths = None;
+                        self.status_toast =
+                            format!("Opened {title} — click Depth Pro 2 for real 3D depth");
+                    }
+                    Err(e) => self.status_toast = format!("Failed to open in Studio: {e}"),
+                }
+                Task::none()
+            }
+        }
+    }
+
+    fn refetch_if_board(&mut self) -> Task<Message> {
+        if matches!(self.nav, NavPage::Board(_)) {
+            let host = self.current_host;
+            self.posts.clear();
+            self.fetch_board_task(host, 1, false)
+        } else {
+            Task::none()
+        }
+    }
+
+    fn active_detail_list(&self) -> Vec<BooruPost> {
+        match self.nav {
+            NavPage::Favorites => self.favorites.clone(),
+            NavPage::BrowseHistory => self.browse_history.iter().map(|i| i.post.clone()).collect(),
+            _ => self.posts.clone(),
+        }
+    }
+
+    fn push_live_params(&self) {
+        let _ = send_ipc_command(&DaemonCommand::UpdateParams {
+            params: self.params,
+        });
+    }
+
+    fn spawn_daemon(&self) -> anyhow::Result<()> {
+        let exe = std::env::current_exe()?;
+        let daemon = exe
+            .parent()
+            .map(|p| {
+                #[cfg(windows)]
+                {
+                    p.join("pr2-daemon.exe")
+                }
+                #[cfg(not(windows))]
+                {
+                    p.join("pr2-daemon")
+                }
+            })
+            .unwrap_or_else(|| PathBuf::from("pr2-daemon"));
+
+        let mut cmd = Command::new(daemon);
+        cmd.args([
+            "--tech",
+            self.params.tech.as_cli(),
+            "--proj",
+            self.params.projection.as_cli(),
+            "--infill",
+            self.params.infill.as_cli(),
+            "--fps",
+            &self.params.target_fps.to_string(),
+            "--strength",
+            &format!("{:.4}", self.params.strength),
+            "--breathing",
+            &format!("{:.3}", self.params.breathing),
+        ]);
+        if self.params.ss_dof {
+            cmd.arg("--ss-dof");
+        }
+        if let Some((c, d)) = &self.bg_paths {
+            cmd.arg("--bg-color").arg(c).arg("--bg-depth").arg(d);
+        }
+        if let Some((c, d)) = &self.fg_paths {
+            cmd.arg("--fg-color").arg(c).arg("--fg-depth").arg(d);
+        }
+        cmd.spawn()?;
+        Ok(())
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let events = iced::event::listen_with(|event, status, _id| {
+            if status == iced::event::Status::Captured {
+                return None;
+            }
+            match event {
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                    Some(Message::CursorMoved(position))
+                }
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(btn)) => {
+                    Some(Message::MousePressed(btn))
+                }
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(btn)) => {
+                    Some(Message::MouseReleased(btn))
+                }
+                iced::Event::Mouse(iced::mouse::Event::WheelScrolled { delta }) => {
+                    Some(Message::MouseScrolled(delta))
+                }
+                iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(mods)) => {
+                    Some(Message::ModifiersChanged(mods))
+                }
+                iced::Event::Keyboard(iced::keyboard::Event::KeyReleased { key, .. }) => {
+                    Some(Message::KeyReleased(key))
+                }
+                iced::Event::Window(iced::window::Event::Resized(size)) => {
+                    Some(Message::WindowResized(size.width, size.height))
+                }
+                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, .. }) => {
+                    Some(Message::KeyPressed(key))
+                }
+                _ => None,
+            }
+        });
+        let tick = if self.depth_pro2_running || self.downloading_model.is_some() {
+            iced::time::every(Duration::from_millis(80)).map(Message::Tick)
+        } else if self.nav == NavPage::Studio && self.params.target_fps >= 9999 {
+            iced::time::every(Duration::from_millis(1)).map(Message::Tick)
+        } else if self.nav == NavPage::Studio
+            && (self.params.camera_mode == CameraMode::Free3D && !self.held_keys.is_empty()
+                || self.params.breathing > 0.001
+                || !self.camera.is_settled(self.params.breathing))
+        {
+            let hz = pr2_platform::primary_refresh_rate_hz().max(60);
+            let frame_ms = (1000 / hz).max(4) as u64;
+            iced::time::every(Duration::from_millis(frame_ms)).map(Message::Tick)
+        } else {
+            Subscription::none()
+        };
+        Subscription::batch([events, tick])
+    }
+
+    // --- macOS Photos v12 View Hierarchy ---
+
+    fn view(&self) -> Element<'_, Message> {
+        let content: Element<'_, Message> = if let Some(post) = self.selected_post.clone() {
+            self.view_lightbox(post)
+        } else {
+            match self.nav {
+                NavPage::Studio => self.view_studio(),
+                NavPage::Favorites => self.view_grid(true),
+                NavPage::BrowseHistory => self.view_browse_history(),
+                NavPage::WallpaperHistory => self.view_wallpaper_history(),
+                NavPage::Board(_) => self.view_grid(false),
+                NavPage::Settings => self.view_settings(),
+            }
+        };
+
+        if self.sidebar_open && self.selected_post.is_none() && self.hud_visible {
+            stack![
+                content,
+                row![
+                    container(self.view_sidebar())
+                        .padding(Padding::from([12, 12]))
+                        .width(Length::Fixed(236.0))
+                        .height(Length::Fill),
+                    Space::new().width(Length::Fill),
+                ]
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+        } else {
+            content
+        }
+    }
+
+    fn view_sidebar(&self) -> Element<'_, Message> {
+        let is_daemon_on = self.daemon_status.is_some();
+        let dot_color = if is_daemon_on {
+            theme::STATUS_GREEN
+        } else {
+            theme::TEXT_MUTED
+        };
+        let status_label = match &self.daemon_status {
+            Some(st) => format!("Active · {}", st.tech.short_label()),
+            None => "Daemon Idle".to_string(),
+        };
+
+        let mut nav_col = column![
+            row![
+                text("pr²").size(19).color(Color::WHITE),
+                Space::new().width(Length::Fill),
+                text("MIT").size(10).color(theme::TEXT_MUTED),
+            ]
+            .align_y(Alignment::Center)
+            .padding(Padding::from([4, 6])),
+            Space::new().height(8),
+            text("LIBRARY").size(10).color(theme::TEXT_MUTED),
+            sidebar_row("3D Studio", self.nav == NavPage::Studio, NavPage::Studio),
+            sidebar_row(
+                format!("Favorites ({})", self.favorites.len()),
+                self.nav == NavPage::Favorites,
+                NavPage::Favorites,
+            ),
+            sidebar_row(
+                format!("Recently Viewed ({})", self.browse_history.len()),
+                self.nav == NavPage::BrowseHistory,
+                NavPage::BrowseHistory,
+            ),
+            sidebar_row(
+                format!("Wallpaper History ({})", self.wallpaper_history.len()),
+                self.nav == NavPage::WallpaperHistory,
+                NavPage::WallpaperHistory,
+            ),
+        ]
+        .spacing(3);
+
+        if !self.smart_albums.is_empty() {
+            nav_col = nav_col
+                .push(Space::new().height(10))
+                .push(text("SMART ALBUMS").size(10).color(theme::TEXT_MUTED));
+            for album in &self.smart_albums {
+                nav_col = nav_col.push(
+                    row![
+                        button(text(album.name.clone()).size(12))
+                            .on_press(Message::OpenSmartAlbum(album.clone()))
+                            .padding([6, 8])
+                            .width(Length::Fill)
+                            .style(theme::sidebar_item(false)),
+                        button(text("×").size(11))
+                            .on_press(Message::DeleteSmartAlbum(album.id))
+                            .padding([5, 6])
+                            .style(theme::segment_button(false)),
+                    ]
+                    .spacing(2)
+                    .align_y(Alignment::Center),
+                );
+            }
+        }
+
+        nav_col = nav_col
+            .push(Space::new().height(10))
+            .push(text("DISCOVER").size(10).color(theme::TEXT_MUTED))
+            .push(sidebar_row(
+                "Yande.re",
+                self.nav == NavPage::Board(BooruHost::Yandere),
+                NavPage::Board(BooruHost::Yandere),
+            ))
+            .push(sidebar_row(
+                "Konachan",
+                self.nav == NavPage::Board(BooruHost::Konachan),
+                NavPage::Board(BooruHost::Konachan),
+            ))
+            .push(sidebar_row(
+                "Danbooru",
+                self.nav == NavPage::Board(BooruHost::Danbooru),
+                NavPage::Board(BooruHost::Danbooru),
+            ))
+            .push(Space::new().height(10))
+            .push(text("SYSTEM").size(10).color(theme::TEXT_MUTED))
+            .push(sidebar_row(
+                "Depth Pro 2 Settings",
+                self.nav == NavPage::Settings,
+                NavPage::Settings,
+            ));
+
+        let body = column![
+            scrollable(nav_col).height(Length::Fill),
+            container(
+                column![
+                    row![
+                        container(Space::new().width(7).height(7)).style(move |_| {
+                            container::Style {
+                                background: Some(iced::Background::Color(dot_color)),
+                                border: iced::Border {
+                                    radius: 999.0.into(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            }
+                        }),
+                        text(status_label).size(11).color(theme::TEXT_PRIMARY),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                    text(if is_daemon_on {
+                        "Desktop wallpaper running"
+                    } else {
+                        "0 MB background RAM"
+                    })
+                    .size(10)
+                    .color(theme::TEXT_MUTED),
+                    row![
+                        button(text(if is_daemon_on { "Update" } else { "Start" }).size(11))
+                            .on_press(Message::ApplyToDesktop)
+                            .padding([4, 10])
+                            .style(theme::glass_button),
+                        button(text("Stop").size(11))
+                            .on_press(Message::StopDaemon)
+                            .padding([4, 10])
+                            .style(theme::glass_button),
+                    ]
+                    .spacing(6),
+                ]
+                .spacing(6)
+                .padding(10)
+            )
+            .width(Length::Fill)
+            .style(theme::inset_card),
+        ]
+        .spacing(8)
+        .padding(12)
+        .height(Length::Fill);
+
+        container(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::glass_panel)
+            .into()
+    }
+
+    fn view_studio(&self) -> Element<'_, Message> {
+        let canvas = container(
+            shader(PreviewProgram {
+                scene: Arc::clone(&self.scene),
+                scene_version: self.scene_version,
+                params: self.params,
+                offset: self.camera.offset(self.params.breathing),
+                free_cam: self.free_cam,
+                frame_counter: Arc::clone(&self.gpu_frame_counter),
+            })
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::studio_backdrop);
+
+        if !self.hud_visible {
+            return stack![
+                canvas,
+                column![
+                    row![
+                        Space::new().width(Length::Fill),
+                        container(
+                            button(text("Show HUD (Esc)").size(11))
+                                .on_press(Message::ToggleHud)
+                                .padding([5, 12])
+                                .style(theme::segment_button(false))
+                        )
+                        .padding(4)
+                        .style(theme::glass_capsule),
+                    ]
+                    .padding(14),
+                    Space::new().height(Length::Fill),
+                ]
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+        }
+
+        let left_pad = if self.sidebar_open { 248.0 } else { 14.0 };
+        let tech_capsule = container(
+            row![
+                tip_pill("Mesh+GS", self.params.tech == SplatTech::MeshHybrid, Message::SetTech(SplatTech::MeshHybrid), SplatTech::MeshHybrid.description()),
+                tip_pill("EWA", self.params.tech == SplatTech::Ewa3dgs, Message::SetTech(SplatTech::Ewa3dgs), SplatTech::Ewa3dgs.description()),
+                tip_pill("2DGS", self.params.tech == SplatTech::Surfel2dgs, Message::SetTech(SplatTech::Surfel2dgs), SplatTech::Surfel2dgs.description()),
+            ]
+            .spacing(2),
+        )
+        .padding(4)
+        .style(theme::glass_capsule);
+
+        let fx_capsule = container(
+            row![
+                tip_pill("SS DoF", self.params.ss_dof, Message::ToggleSsDof, "Screen-Space Depth of Field using the hardware depth buffer. Smooth, halo-free bokeh around the Focus Plane."),
+            ]
+            .spacing(2),
+        )
+        .padding(4)
+        .style(theme::glass_capsule);
+
+        let proj_capsule = container(
+            row![
+                seg_pill("Persp", self.params.projection == ProjectionMode::Perspective, Message::SetProjection(ProjectionMode::Perspective)),
+                seg_pill("Ortho", self.params.projection == ProjectionMode::Orthographic, Message::SetProjection(ProjectionMode::Orthographic)),
+            ]
+            .spacing(2),
+        )
+        .padding(4)
+        .style(theme::glass_capsule);
+
+        let cam_capsule = container(
+            row![
+                seg_pill("Wallpaper", self.params.camera_mode == CameraMode::Wallpaper, Message::SetCameraMode(CameraMode::Wallpaper)),
+                seg_pill("Free 3D", self.params.camera_mode == CameraMode::Free3D, Message::SetCameraMode(CameraMode::Free3D)),
+            ]
+            .spacing(2),
+        )
+        .padding(4)
+        .style(theme::glass_capsule);
+
+        let top_bar = row![
+            Space::new().width(Length::Fixed(left_pad)),
+            container(
+                row![
+                    button(text(if self.sidebar_open { "◧" } else { "☰" }).size(13))
+                        .on_press(Message::ToggleSidebar)
+                        .padding([4, 9])
+                        .style(theme::segment_button(false)),
+                    column![
+                        text(&self.scene.name).size(12).color(Color::WHITE),
+                        text(if self.scene.has_real_depth() {
+                            format!("{} layer · Depth Pro 2", self.scene.layers.len())
+                        } else {
+                            "2D Flat (no depth)".to_string()
+                        })
+                        .size(10)
+                        .color(theme::TEXT_SECONDARY),
+                    ]
+                    .spacing(0),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .padding([4, 12])
+            )
+            .style(theme::glass_capsule),
+            Space::new().width(Length::Fill),
+            tech_capsule,
+            fx_capsule,
+            proj_capsule,
+            cam_capsule,
+            Space::new().width(Length::Fill),
+            container(
+                row![
+                    button(
+                        text(if self.depth_pro2_running {
+                            "Running…"
+                        } else {
+                            "Depth Pro 2"
+                        })
+                        .size(11)
+                    )
+                    .on_press_maybe((!self.depth_pro2_running).then_some(Message::GenerateDepthPro2))
+                    .padding([5, 11])
+                    .style(theme::segment_button(self.depth_pro2_running)),
+                    button(text(self.params.display_mode.label()).size(11))
+                        .on_press(Message::CycleDisplayMode)
+                        .padding([5, 11])
+                        .style(theme::segment_button(
+                            self.params.display_mode != DisplayMode::Color
+                        )),
+                    button(text("Adjust").size(11))
+                        .on_press(Message::ToggleInspector)
+                        .padding([5, 11])
+                        .style(theme::segment_button(self.inspector_open)),
+                    button(text("Hide").size(11))
+                        .on_press(Message::ToggleHud)
+                        .padding([5, 10])
+                        .style(theme::segment_button(false)),
+                ]
+                .spacing(2)
+            )
+            .padding(4)
+            .style(theme::glass_capsule),
+            button(text("Set Wallpaper").size(12))
+                .on_press(Message::ApplyToDesktop)
+                .padding([7, 14])
+                .style(theme::accent_button),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .padding(Padding::from([12, 14]));
+
+        let mut overlay = column![top_bar];
+        if self.inspector_open {
+            overlay = overlay.push(
+                row![
+                    Space::new().width(Length::Fill),
+                    container(self.view_inspector())
+                        .padding(Padding::new(0.0).right(14).bottom(14))
+                        .width(Length::Fixed(300.0))
+                        .height(Length::Fill),
+                ]
+                .height(Length::Fill),
+            );
+        } else {
+            overlay = overlay.push(Space::new().height(Length::Fill));
+        }
+
+        if self.depth_pro2_running {
+            const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            let spin = SPIN[self.spinner_frame % SPIN.len()];
+            let elapsed = self
+                .depth_started_at
+                .map(|t| t.elapsed().as_secs_f32())
+                .unwrap_or(0.0);
+            let progress_hud = container(
+                column![
+                    row![
+                        text(format!("{spin}  {}", self.depth_stage)).size(12).color(Color::WHITE),
+                        Space::new().width(Length::Fill),
+                        text(format!("{:.0}% · {:.1}s", self.depth_progress, elapsed))
+                            .size(11)
+                            .color(theme::TEXT_SECONDARY),
+                    ]
+                    .align_y(Alignment::Center),
+                    progress_bar(0.0..=100.0, self.depth_progress)
+                        .length(Length::Fill)
+                        .girth(Length::Fixed(5.0))
+                        .style(theme::apple_progress_bar),
+                ]
+                .spacing(6)
+                .padding([10, 16]),
+            )
+            .width(Length::Fixed(390.0))
+            .style(theme::glass_panel);
+
+            overlay = overlay.push(
+                container(progress_hud)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .padding(Padding::new(0.0).bottom(22)),
+            );
+        }
+
+        if !self.scene.has_real_depth() && !self.depth_pro2_running {
+            overlay = overlay.push(
+                container(
+                    container(
+                        row![
+                            text("2D Flat Image — No fake depth used.").size(12).color(Color::WHITE),
+                            button(text("Generate Depth Pro 2").size(11))
+                                .on_press(Message::GenerateDepthPro2)
+                                .padding([5, 11])
+                                .style(theme::accent_button),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .padding([8, 14]),
+                    )
+                    .style(theme::glass_capsule),
+                )
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .padding(Padding::new(0.0).bottom(18)),
+            );
+        } else if self.params.camera_mode == CameraMode::Free3D && !self.depth_pro2_running {
+            overlay = overlay.push(
+                container(
+                    container(
+                        row![
+                            text("Free 3D · Drag: Orbit · Right/Shift+Drag: Pan · Scroll: Zoom · WASD/QE: Fly")
+                                .size(11)
+                                .color(theme::TEXT_SECONDARY),
+                            button(text("Reset Cam (R)").size(10))
+                                .on_press(Message::ResetFreeCamera)
+                                .padding([3, 9])
+                                .style(theme::segment_button(false)),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .padding([6, 14]),
+                    )
+                    .style(theme::glass_capsule),
+                )
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .padding(Padding::new(0.0).bottom(16)),
+            );
+        }
+
+        let is_uncapped = self.params.target_fps >= 9999;
+        let is_idle = !is_uncapped
+            && self.params.camera_mode == CameraMode::Wallpaper
+            && self.camera.is_settled(self.params.breathing);
+        let fps_label = if is_idle {
+            "Idle · 0 FPS".to_string()
+        } else if is_uncapped {
+            format!("{:.0} FPS (Max)", self.measured_fps)
+        } else {
+            format!("{:.0} FPS", self.measured_fps)
+        };
+        let fps_badge = container(
+            text(fps_label).size(11).color(if is_idle {
+                theme::TEXT_MUTED
+            } else {
+                Color::from_rgb(0.55, 0.92, 0.68)
+            }),
+        )
+        .padding([4, 10])
+        .style(theme::glass_capsule);
+        let bottom_left_fps = row![
+            Space::new().width(Length::Fixed(left_pad)),
+            fps_badge,
+            Space::new().width(Length::Fill),
+        ]
+        .padding(Padding::new(0.0).left(14).bottom(14));
+        overlay = overlay.push(bottom_left_fps);
+
+        stack![canvas, overlay]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_inspector(&self) -> Element<'_, Message> {
+        let content = scrollable(
+            column![
+                text("ADJUST").size(10).color(theme::TEXT_MUTED),
+                container(
+                    column![
+                        text("3D PROJECTION").size(10).color(theme::TEXT_SECONDARY),
+                        thin_slider("Parallax Depth", format!("{:.3}", self.params.strength), 0.0..=0.12, self.params.strength, 0.002, Message::SetStrength),
+                        thin_slider("Focus Plane", format!("{:.2}", self.params.focus), 0.0..=1.0, self.params.focus, 0.01, Message::SetFocus),
+                        {
+                            let is_custom_pivot = (self.params.pivot_uv[0] - 0.5).abs() > 0.005
+                                || (self.params.pivot_uv[1] - 0.5).abs() > 0.005;
+                            row![
+                                text(if is_custom_pivot {
+                                    format!(
+                                        "Pivot: ({:.0}%, {:.0}%)",
+                                        self.params.pivot_uv[0] * 100.0,
+                                        self.params.pivot_uv[1] * 100.0
+                                    )
+                                } else {
+                                    "Click image to set 3D pivot (x, y, z)".to_string()
+                                })
+                                .size(10)
+                                .color(theme::TEXT_MUTED),
+                                Space::new().width(Length::Fill),
+                                if is_custom_pivot {
+                                    Element::from(
+                                        button(text("Reset Pivot").size(10))
+                                            .on_press(Message::ResetPivot)
+                                            .padding([2, 7])
+                                            .style(theme::segment_button(false)),
+                                    )
+                                } else {
+                                    Space::new().width(0).into()
+                                },
+                            ]
+                            .align_y(Alignment::Center)
+                        },
+                        thin_slider("Zoom", format!("{:.2}×", self.params.zoom), 0.8..=1.6, self.params.zoom, 0.02, Message::SetZoom),
+                        button(
+                            text(if self.depth_pro2_running {
+                                format!("Running {} ({:.0}%)", self.selected_depth_model, self.depth_progress)
+                            } else {
+                                format!("Generate Depth ({})", self.selected_depth_model)
+                            })
+                            .size(11)
+                        )
+                        .on_press_maybe(
+                            (!self.depth_pro2_running).then_some(Message::GenerateDepthPro2),
+                        )
+                        .padding([7, 12])
+                        .width(Length::Fill)
+                        .style(theme::accent_button),
+                        if self.depth_pro2_running {
+                            Element::from(
+                                progress_bar(0.0..=100.0, self.depth_progress)
+                                    .length(Length::Fill)
+                                    .girth(Length::Fixed(4.0))
+                                    .style(theme::apple_progress_bar),
+                            )
+                        } else {
+                            Space::new().height(0).into()
+                        },
+                    ]
+                    .spacing(10)
+                    .padding(12)
+                )
+                .width(Length::Fill)
+                .style(theme::inset_card),
+                container(
+                    column![
+                        text("3DGS RENDERING & INFILL").size(10).color(theme::TEXT_SECONDARY),
+                        text("Disocclusion Infill").size(10).color(theme::TEXT_MUTED),
+                        row![
+                            tip_pill("Off", self.params.infill == InfillMode::Off, Message::SetInfill(InfillMode::Off), InfillMode::Off.description()),
+                            tip_pill("Diffusion", self.params.infill == InfillMode::Diffusion, Message::SetInfill(InfillMode::Diffusion), InfillMode::Diffusion.description()),
+                            tip_pill("Telea", self.params.infill == InfillMode::Telea, Message::SetInfill(InfillMode::Telea), InfillMode::Telea.description()),
+                            tip_pill("Dream", self.params.infill == InfillMode::DreamBlur, Message::SetInfill(InfillMode::DreamBlur), InfillMode::DreamBlur.description()),
+                        ]
+                        .spacing(4),
+                        text(self.params.infill.description()).size(10).color(theme::TEXT_MUTED),
+                        text(format!("Splat tech — {}", self.params.tech.description())).size(10).color(theme::TEXT_MUTED),
+                        thin_slider("3DGS Splat Scale", format!("{:.2}", self.params.splat_scale), 0.5..=2.5, self.params.splat_scale, 0.05, Message::SetSplatScale),
+                        thin_slider("Perspective FOV", format!("{:.1}°", self.params.fov_deg), 16.0..=82.0, self.params.fov_deg, 0.5, Message::SetFov),
+                        if let Some(fov) = self.scene.estimated_fov_deg {
+                            Element::from(
+                                button(text(format!("Use Depth Pro 2 FOV ({fov:.1}°)")).size(10))
+                                    .on_press(Message::ApplyEstimatedFov)
+                                    .padding([4, 10])
+                                    .width(Length::Fill)
+                                    .style(theme::glass_button),
+                            )
+                        } else {
+                            Space::new().height(0).into()
+                        },
+                        tip_pill("SS DoF", self.params.ss_dof, Message::ToggleSsDof, "Screen-Space Depth of Field using the hardware depth buffer."),
+                        thin_slider("SS DoF Blur", format!("{:.2}", self.params.dof_strength), 0.0..=1.2, self.params.dof_strength, 0.02, Message::SetDofStrength),
+                        thin_slider("Idle Breathing", format!("{:.2}", self.params.breathing), 0.0..=1.0, self.params.breathing, 0.02, Message::SetBreathing),
+                    ]
+                    .spacing(10)
+                    .padding(12)
+                )
+                .width(Length::Fill)
+                .style(theme::inset_card),
+                container(
+                    column![
+                        text("POWER & FPS CAP").size(10).color(theme::TEXT_SECONDARY),
+                        row![
+                            seg_pill("Auto", self.params.target_fps == 0, Message::SetTargetFps(0)),
+                            seg_pill("30", self.params.target_fps == 30, Message::SetTargetFps(30)),
+                            seg_pill("60", self.params.target_fps == 60, Message::SetTargetFps(60)),
+                            seg_pill("120", self.params.target_fps == 120, Message::SetTargetFps(120)),
+                            seg_pill("Max", self.params.target_fps >= 9999, Message::SetTargetFps(9999)),
+                        ]
+                        .spacing(3),
+                        text(format!("Auto = hardware max ({} Hz) · Max = uncapped · Breathing 0 = 0% idle GPU", pr2_platform::primary_refresh_rate_hz())).size(10).color(theme::TEXT_MUTED),
+                    ]
+                    .spacing(8)
+                    .padding(12)
+                )
+                .width(Length::Fill)
+                .style(theme::inset_card),
+                container(
+                    column![
+                        text("SCENES").size(10).color(theme::TEXT_SECONDARY),
+                        button(text("Anime Demo").size(11))
+                            .on_press(Message::LoadDemoScene)
+                            .padding([6, 10])
+                            .width(Length::Fill)
+                            .style(theme::glass_button),
+                        button(text("Color + Depth").size(11))
+                            .on_press(Message::PickSinglePair)
+                            .padding([6, 10])
+                            .width(Length::Fill)
+                            .style(theme::glass_button),
+                    ]
+                    .spacing(8)
+                    .padding(12)
+                )
+                .width(Length::Fill)
+                .style(theme::inset_card),
+                container(Space::new().height(1)).width(Length::Fill).style(theme::hairline),
+                text(&self.status_toast).size(11).color(theme::TEXT_SECONDARY),
+                text("Keys: 1-4 Tech · P Persp/Ortho · V Free 3D · R Reset").size(10).color(theme::TEXT_MUTED),
+            ]
+            .spacing(10)
+            .padding(14),
+        );
+
+        container(content)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::glass_panel)
+            .into()
+    }
+
+    fn view_grid(&self, is_favorites: bool) -> Element<'_, Message> {
+        let left_pad = if self.sidebar_open { 248.0 } else { 14.0 };
+        let posts = if is_favorites {
+            &self.favorites
+        } else {
+            &self.posts
+        };
+        let title = if is_favorites {
+            "Favorites"
+        } else {
+            self.current_host.label()
+        };
+        let active_filters = self.filter.active_count();
+        let filters_label = if active_filters > 0 {
+            format!("Filters ({active_filters})")
+        } else {
+            "Filters".into()
+        };
+
+        let toolbar = row![
+            Space::new().width(Length::Fixed(left_pad)),
+            container(
+                row![
+                    button(text(if self.sidebar_open { "◧" } else { "☰" }).size(13))
+                        .on_press(Message::ToggleSidebar)
+                        .padding([4, 9])
+                        .style(theme::segment_button(false)),
+                    text(title).size(14).color(Color::WHITE),
+                    text(format!("{} items", posts.len()))
+                        .size(11)
+                        .color(theme::TEXT_MUTED),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .padding([5, 12])
+            )
+            .style(theme::glass_capsule),
+            Space::new().width(Length::Fill),
+            if !is_favorites {
+                Element::from(
+                    container(
+                        row![
+                            text_input("Search tags (-exclude)...", &self.search_query)
+                                .on_input(Message::SetSearchQuery)
+                                .on_submit(Message::SearchSubmitted)
+                                .padding([5, 10])
+                                .size(12)
+                                .width(Length::Fixed(200.0)),
+                            button(text("History").size(11))
+                                .on_press(Message::ToggleSearchHistoryStrip)
+                                .padding([5, 9])
+                                .style(theme::segment_button(self.show_search_history)),
+                            button(text(filters_label).size(11))
+                                .on_press(Message::ToggleFilters)
+                                .padding([5, 10])
+                                .style(theme::segment_button(self.filters_open || active_filters > 0)),
+                            button(text(if self.loading_posts { "…" } else { "Go" }).size(11))
+                                .on_press(Message::SearchSubmitted)
+                                .padding([5, 12])
+                                .style(theme::accent_button),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding(4)
+                    .style(theme::glass_capsule),
+                )
+            } else {
+                Space::new().width(1).into()
+            },
+            Space::new().width(Length::Fill),
+            container(
+                row![
+                    button(text(if self.grid_square { "Crop" } else { "Masonry" }).size(11))
+                        .on_press(Message::ToggleGridAspect)
+                        .padding([5, 10])
+                        .style(theme::segment_button(!self.grid_square)),
+                    text("−").size(12).color(theme::TEXT_MUTED),
+                    slider(3.0..=7.0, 10.0 - self.grid_zoom, |v| Message::SetGridZoom(10.0 - v))
+                        .step(0.5_f32)
+                        .width(Length::Fixed(72.0))
+                        .style(theme::apple_slider),
+                    text("+").size(12).color(theme::TEXT_MUTED),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .padding([4, 12])
+            )
+            .style(theme::glass_capsule),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .padding(Padding::from([12, 14]));
+
+        let mut root = column![toolbar].spacing(6);
+
+        // Optional autocomplete suggestions strip
+        if !is_favorites && !self.tag_suggestions.is_empty() {
+            let mut srow = row![text("Tags:").size(10).color(theme::TEXT_MUTED)].spacing(6).align_y(Alignment::Center);
+            for s in &self.tag_suggestions {
+                srow = srow.push(
+                    button(text(s.name.clone()).size(11))
+                        .on_press(Message::ApplyTagSuggestion(s.name.clone()))
+                        .padding([3, 9])
+                        .style(theme::tag_chip),
+                );
+            }
+            root = root.push(
+                container(scrollable(srow).direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::hidden())))
+                    .padding(Padding::new(0.0).left(left_pad).right(14)),
+            );
+        }
+
+        // Optional recent search history strip
+        if !is_favorites && self.show_search_history {
+            let mut hrow = row![
+                text("Recent:").size(10).color(theme::TEXT_MUTED),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            for item in self.search_history.iter().take(10) {
+                hrow = hrow.push(
+                    row![
+                        button(text(format!("{} · {}", item.host.label(), item.query)).size(11))
+                            .on_press(Message::ApplySearchHistory(item.host, item.query.clone()))
+                            .padding([3, 8])
+                            .style(theme::tag_chip),
+                        button(text("×").size(10))
+                            .on_press(Message::DeleteSearchHistory(item.id))
+                            .padding([3, 5])
+                            .style(theme::segment_button(false)),
+                    ]
+                    .spacing(1),
+                );
+            }
+            if !self.search_history.is_empty() {
+                hrow = hrow.push(
+                    button(text("Clear").size(10))
+                        .on_press(Message::ClearSearchHistory)
+                        .padding([3, 8])
+                        .style(theme::segment_button(false)),
+                );
+            }
+            root = root.push(
+                container(scrollable(hrow).direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::hidden())))
+                    .padding(Padding::new(0.0).left(left_pad).right(14)),
+            );
+        }
+
+        // Collapsible Wallpaper-First Filter Bar
+        if !is_favorites && self.filters_open {
+            let aspect_pills = AspectFilter::ALL.into_iter().fold(row![].spacing(3), |r, a| {
+                r.push(seg_pill(a.label(), self.filter.aspect == a, Message::SetAspectFilter(a)))
+            });
+            let res_pills = MinResolution::ALL.into_iter().fold(row![].spacing(3), |r, m| {
+                r.push(seg_pill(m.label(), self.filter.min_res == m, Message::SetMinRes(m)))
+            });
+            let sort_pills = SortOrder::ALL.into_iter().fold(row![].spacing(3), |r, s| {
+                r.push(seg_pill(s.label(), self.filter.sort == s, Message::SetSortOrder(s)))
+            });
+            let filter_bar = container(
+                row![
+                    column![text("ASPECT").size(9).color(theme::TEXT_MUTED), aspect_pills].spacing(3),
+                    column![text("MIN RES").size(9).color(theme::TEXT_MUTED), res_pills].spacing(3),
+                    column![text("SORT").size(9).color(theme::TEXT_MUTED), sort_pills].spacing(3),
+                    Space::new().width(Length::Fill),
+                    button(text(self.filter.rating_label()).size(11))
+                        .on_press(Message::CycleRatingMode)
+                        .padding([5, 11])
+                        .style(theme::segment_button(self.filter.allow_questionable || self.filter.allow_explicit)),
+                    button(text("Clean Art").size(11))
+                        .on_press(Message::ToggleCleanWallpaper)
+                        .padding([5, 11])
+                        .style(theme::segment_button(self.filter.clean_wallpaper)),
+                    button(text("☆ Pin Album").size(11))
+                        .on_press(Message::PinSmartAlbum)
+                        .padding([5, 11])
+                        .style(theme::glass_button),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .padding([8, 12]),
+            )
+            .width(Length::Fill)
+            .style(theme::glass_panel);
+
+            root = root.push(
+                container(filter_bar).padding(Padding::new(0.0).left(left_pad).right(14)),
+            );
+        }
+
+        let available_w = (self.win_size.0 - left_pad - 28.0).max(400.0);
+        let mut grid_col = column![].spacing(8.0);
+        if let Some(err) = &self.booru_error {
+            grid_col = grid_col.push(
+                container(
+                    text(format!("Error: {err}"))
+                        .size(12)
+                        .color(Color::from_rgb(1.0, 0.45, 0.45)),
+                )
+                .padding(12)
+                .style(theme::inset_card),
+            );
+        }
+
+        if posts.is_empty() && !self.loading_posts {
+            let empty_msg = if is_favorites {
+                "No favorites yet. Click any artwork and hit ♥ Favorite."
+            } else {
+                "No artworks matched your filters. Try loosening Aspect / Min Res or changing tags."
+            };
+            grid_col = grid_col.push(
+                container(text(empty_msg).size(13).color(theme::TEXT_SECONDARY))
+                    .padding(36)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+            );
+        } else {
+            grid_col = grid_col.push(self.render_photo_rows(posts, available_w));
+        }
+
+        if !is_favorites && !posts.is_empty() {
+            grid_col = grid_col.push(
+                container(
+                    button(text(if self.loading_posts { "Loading..." } else { "Load More" }).size(12))
+                        .on_press(Message::LoadMore)
+                        .padding([8, 22])
+                        .style(theme::glass_button),
+                )
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .padding(Padding::from([16, 0])),
+            );
+        }
+
+        root = root.push(
+            scrollable(
+                container(grid_col)
+                    .padding(Padding::new(0.0).left(left_pad).right(14).bottom(24))
+                    .width(Length::Fill),
+            )
+            .height(Length::Fill),
+        );
+
+        container(root)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::grid_backdrop)
+            .into()
+    }
+
+    fn render_photo_rows<'a>(&'a self, posts: &'a [BooruPost], available_w: f32) -> Element<'a, Message> {
+        let gap = 8.0;
+        let fav_keys: HashSet<String> = self.favorites.iter().map(|p| p.cache_key()).collect();
+        let mut out = column![].spacing(gap);
+
+        if self.grid_square {
+            let cols = self.grid_zoom.round().clamp(3.0, 7.0) as usize;
+            let tile_w = ((available_w - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0);
+            let tile_h = tile_w * 0.72;
+            for chunk in posts.chunks(cols) {
+                let mut r = row![].spacing(gap);
+                for post in chunk {
+                    r = r.push(self.photo_tile(post, tile_w, tile_h, ContentFit::Cover, fav_keys.contains(&post.cache_key())));
+                }
+                out = out.push(r);
+            }
+        } else {
+            // True Justified Masonry layout (modern successor to PRPR's JustifiedWrapPanel).
+            let target_h = (available_w / self.grid_zoom.clamp(3.0, 7.0)) * 0.78;
+            let mut row_items: Vec<(&BooruPost, f32)> = Vec::new();
+            let mut aspect_sum = 0.0f32;
+            for post in posts {
+                let ar = (post.width as f32 / post.height.max(1) as f32).clamp(0.48, 2.5);
+                row_items.push((post, ar));
+                aspect_sum += ar;
+                let row_w = aspect_sum * target_h + gap * (row_items.len() as f32 - 1.0);
+                if row_w >= available_w {
+                    let exact_h = ((available_w - gap * (row_items.len() as f32 - 1.0)) / aspect_sum).clamp(110.0, 380.0);
+                    let mut r = row![].spacing(gap);
+                    for (p, a) in row_items.drain(..) {
+                        r = r.push(self.photo_tile(p, a * exact_h, exact_h, ContentFit::Cover, fav_keys.contains(&p.cache_key())));
+                    }
+                    out = out.push(r);
+                    aspect_sum = 0.0;
+                }
+            }
+            if !row_items.is_empty() {
+                let mut r = row![].spacing(gap);
+                for (p, a) in row_items {
+                    r = r.push(self.photo_tile(p, a * target_h, target_h, ContentFit::Cover, fav_keys.contains(&p.cache_key())));
+                }
+                out = out.push(r);
+            }
+        }
+        out.into()
+    }
+
+    fn photo_tile<'a>(
+        &'a self,
+        post: &'a BooruPost,
+        w: f32,
+        h: f32,
+        fit: ContentFit,
+        is_fav: bool,
+    ) -> Element<'a, Message> {
+        let key = post.cache_key();
+        let base: Element<'_, Message> = if let Some(handle) = self.thumbs.get(&key) {
+            img(handle.clone())
+                .width(Length::Fixed(w))
+                .height(Length::Fixed(h))
+                .content_fit(fit)
+                .into()
+        } else {
+            container(text(format!("#{}", post.id)).size(11).color(theme::TEXT_MUTED))
+                .width(Length::Fixed(w))
+                .height(Length::Fixed(h))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(theme::photo_card)
+                .into()
+        };
+
+        let mut badge_row = row![Space::new().width(Length::Fill)].spacing(4).padding(5);
+        if is_fav {
+            badge_row = badge_row.push(
+                container(text("♥").size(10).color(Color::from_rgb(1.0, 0.36, 0.45)))
+                    .padding([2, 5])
+                    .style(theme::glass_capsule),
+            );
+        }
+        if let Some(res) = post.resolution_badge() {
+            badge_row = badge_row.push(
+                container(text(res).size(9).color(Color::WHITE))
+                    .padding([2, 6])
+                    .style(theme::glass_capsule),
+            );
+        }
+
+        let card = stack![
+            base,
+            column![badge_row, Space::new().height(Length::Fill)]
+                .width(Length::Fixed(w))
+                .height(Length::Fixed(h)),
+        ];
+
+        button(card)
+            .on_press(Message::OpenDetail(post.clone()))
+            .padding(0)
+            .style(theme::card_button)
+            .into()
+    }
+
+    fn view_browse_history(&self) -> Element<'_, Message> {
+        let left_pad = if self.sidebar_open { 248.0 } else { 14.0 };
+        let toolbar = row![
+            Space::new().width(Length::Fixed(left_pad)),
+            container(
+                row![
+                    button(text(if self.sidebar_open { "◧" } else { "☰" }).size(13))
+                        .on_press(Message::ToggleSidebar)
+                        .padding([4, 9])
+                        .style(theme::segment_button(false)),
+                    text("Recently Viewed").size(14).color(Color::WHITE),
+                    text(format!("{} items", self.browse_history.len()))
+                        .size(11)
+                        .color(theme::TEXT_MUTED),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .padding([5, 12])
+            )
+            .style(theme::glass_capsule),
+            Space::new().width(Length::Fill),
+            container(
+                row![
+                    button(text(if self.history_paused { "Resume Recording" } else { "Pause History" }).size(11))
+                        .on_press(Message::TogglePauseHistory)
+                        .padding([5, 11])
+                        .style(theme::segment_button(self.history_paused)),
+                    button(text("Clear History").size(11))
+                        .on_press(Message::ClearBrowseHistory)
+                        .padding([5, 11])
+                        .style(theme::segment_button(false)),
+                ]
+                .spacing(3)
+            )
+            .padding(4)
+            .style(theme::glass_capsule),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .padding(Padding::from([12, 14]));
+
+        let now = now_unix();
+        let available_w = (self.win_size.0 - left_pad - 28.0).max(400.0);
+        let mut content = column![].spacing(12);
+
+        if self.browse_history.is_empty() {
+            content = content.push(
+                container(text("No browse history yet. Open any artwork from Yande.re, Konachan, or Danbooru.").size(13).color(theme::TEXT_SECONDARY))
+                    .padding(36)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+            );
+        } else {
+            for label in ["Today", "Yesterday", "This Week", "Earlier"] {
+                let group: Vec<BooruPost> = self
+                    .browse_history
+                    .iter()
+                    .filter(|i| history_bucket(i.viewed_at, now) == label)
+                    .map(|i| i.post.clone())
+                    .collect();
+                if group.is_empty() {
+                    continue;
+                }
+                content = content
+                    .push(text(label).size(13).color(theme::TEXT_SECONDARY))
+                    .push(self.render_photo_rows_owned(group, available_w));
+            }
+        }
+
+        container(
+            column![
+                toolbar,
+                scrollable(
+                    container(content)
+                        .padding(Padding::new(0.0).left(left_pad).right(14).bottom(24))
+                        .width(Length::Fill)
+                )
+                .height(Length::Fill),
+            ]
+            .spacing(6),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::grid_backdrop)
+        .into()
+    }
+
+    fn render_photo_rows_owned(&self, posts: Vec<BooruPost>, available_w: f32) -> Element<'_, Message> {
+        let cols = self.grid_zoom.round().clamp(3.0, 7.0) as usize;
+        let gap = 8.0;
+        let tile_w = ((available_w - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0);
+        let tile_h = tile_w * 0.70;
+        let mut out = column![].spacing(gap);
+        for chunk in posts.chunks(cols) {
+            let mut r = row![].spacing(gap);
+            for post in chunk {
+                let key = post.cache_key();
+                let base: Element<'_, Message> = if let Some(handle) = self.thumbs.get(&key) {
+                    img(handle.clone())
+                        .width(Length::Fixed(tile_w))
+                        .height(Length::Fixed(tile_h))
+                        .content_fit(ContentFit::Cover)
+                        .into()
+                } else {
+                    container(text(format!("#{}", post.id)).size(11).color(theme::TEXT_MUTED))
+                        .width(Length::Fixed(tile_w))
+                        .height(Length::Fixed(tile_h))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style(theme::photo_card)
+                        .into()
+                };
+                r = r.push(
+                    button(base)
+                        .on_press(Message::OpenDetail(post.clone()))
+                        .padding(0)
+                        .style(theme::card_button),
+                );
+            }
+            out = out.push(r);
+        }
+        out.into()
+    }
+
+    fn view_wallpaper_history(&self) -> Element<'_, Message> {
+        let left_pad = if self.sidebar_open { 248.0 } else { 14.0 };
+        let can_undo = self.wallpaper_history.len() >= 2;
+        let toolbar = row![
+            Space::new().width(Length::Fixed(left_pad)),
+            container(
+                row![
+                    button(text(if self.sidebar_open { "◧" } else { "☰" }).size(13))
+                        .on_press(Message::ToggleSidebar)
+                        .padding([4, 9])
+                        .style(theme::segment_button(false)),
+                    text("Wallpaper History").size(14).color(Color::WHITE),
+                    text(format!("{} snapshots", self.wallpaper_history.len()))
+                        .size(11)
+                        .color(theme::TEXT_MUTED),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .padding([5, 12])
+            )
+            .style(theme::glass_capsule),
+            Space::new().width(Length::Fill),
+            container(
+                row![
+                    button(text("↺ Undo Previous").size(11))
+                        .on_press_maybe(can_undo.then_some(Message::UndoPreviousWallpaper))
+                        .padding([5, 12])
+                        .style(theme::accent_button),
+                    button(text("Clear").size(11))
+                        .on_press(Message::ClearWallpaperHistory)
+                        .padding([5, 11])
+                        .style(theme::segment_button(false)),
+                ]
+                .spacing(4)
+            )
+            .padding(4)
+            .style(theme::glass_capsule),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .padding(Padding::from([12, 14]));
+
+        let now = now_unix();
+        let mut list = column![].spacing(10);
+        if self.wallpaper_history.is_empty() {
+            list = list.push(
+                container(text("No wallpaper history yet. Click 'Set Wallpaper' in Studio to save snapshots here.").size(13).color(theme::TEXT_SECONDARY))
+                    .padding(36)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+            );
+        } else {
+            for (idx, item) in self.wallpaper_history.iter().enumerate() {
+                let thumb: Element<'_, Message> = if let Some(h) = self.wp_thumbs.get(&item.id) {
+                    img(h.clone())
+                        .width(Length::Fixed(192.0))
+                        .height(Length::Fixed(108.0))
+                        .content_fit(ContentFit::Cover)
+                        .into()
+                } else {
+                    container(text("No Preview").size(11).color(theme::TEXT_MUTED))
+                        .width(Length::Fixed(192.0))
+                        .height(Length::Fixed(108.0))
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style(theme::photo_card)
+                        .into()
+                };
+
+                let card = container(
+                    row![
+                        thumb,
+                        column![
+                            row![
+                                text(item.title.clone()).size(14).color(Color::WHITE),
+                                if idx == 0 {
+                                    container(text("Current").size(10).color(Color::WHITE))
+                                        .padding([2, 8])
+                                        .style(theme::glass_capsule)
+                                } else {
+                                    container(text("").size(10))
+                                },
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                            text(format!(
+                                "{} · {} · {} · Strength {:.3} · {} FPS",
+                                format_age(item.applied_at, now),
+                                item.params.tech.label(),
+                                item.params.projection.short_label(),
+                                item.params.strength,
+                                item.params.target_fps,
+                            ))
+                            .size(11)
+                            .color(theme::TEXT_SECONDARY),
+                            Space::new().height(6),
+                            row![
+                                button(text("Restore to Desktop").size(11))
+                                    .on_press(Message::RestoreWallpaper(item.clone(), true))
+                                    .padding([6, 12])
+                                    .style(theme::accent_button),
+                                button(text("Open in Studio").size(11))
+                                    .on_press(Message::RestoreWallpaper(item.clone(), false))
+                                    .padding([6, 12])
+                                    .style(theme::glass_button),
+                                button(text("Delete").size(11))
+                                    .on_press(Message::DeleteWallpaperHistory(item.id))
+                                    .padding([6, 10])
+                                    .style(theme::glass_button),
+                            ]
+                            .spacing(6),
+                        ]
+                        .spacing(5)
+                        .width(Length::Fill),
+                    ]
+                    .spacing(14)
+                    .align_y(Alignment::Center)
+                    .padding(12),
+                )
+                .width(Length::Fill)
+                .style(theme::inset_card);
+                list = list.push(card);
+            }
+        }
+
+        container(
+            column![
+                toolbar,
+                scrollable(
+                    container(list)
+                        .padding(Padding::new(0.0).left(left_pad).right(14).bottom(24))
+                        .width(Length::Fill)
+                )
+                .height(Length::Fill),
+            ]
+            .spacing(6),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::grid_backdrop)
+        .into()
+    }
+
+    fn view_lightbox(&self, post: BooruPost) -> Element<'_, Message> {
+        let key = post.cache_key();
+        let is_fav = self.favorites.iter().any(|p| p.cache_key() == key);
+
+        let image_el: Element<'_, Message> = if let Some(h) = self.full_images.get(&key) {
+            img(h.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .content_fit(ContentFit::Contain)
+                .into()
+        } else if let Some(h) = self.thumbs.get(&key) {
+            img(h.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .content_fit(ContentFit::Contain)
+                .into()
+        } else {
+            text("Loading artwork...").size(14).color(theme::TEXT_SECONDARY).into()
+        };
+
+        let top_bar = row![
+            container(
+                row![
+                    button(text("‹ Back").size(12))
+                        .on_press(Message::CloseDetail)
+                        .padding([5, 12])
+                        .style(theme::segment_button(false)),
+                    text(format!(
+                        "{} #{} · {}×{} · ★ {}",
+                        post.host.label(),
+                        post.id,
+                        post.width,
+                        post.height,
+                        post.score
+                    ))
+                    .size(12)
+                    .color(theme::TEXT_SECONDARY),
+                    if self.loading_full {
+                        text("  Loading HD...").size(11).color(theme::ACCENT_BLUE)
+                    } else {
+                        text("").size(11)
+                    },
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .padding([4, 10])
+            )
+            .style(theme::glass_capsule),
+            Space::new().width(Length::Fill),
+            container(
+                row![
+                    button(text("‹").size(13)).on_press(Message::StepDetail(-1)).padding([4, 10]).style(theme::segment_button(false)),
+                    button(text("›").size(13)).on_press(Message::StepDetail(1)).padding([4, 10]).style(theme::segment_button(false)),
+                    button(text(if is_fav { "♥ Saved" } else { "♡ Favorite" }).size(11))
+                        .on_press(Message::ToggleFavorite(post.clone()))
+                        .padding([5, 11])
+                        .style(theme::segment_button(is_fav)),
+                    button(text("Save Original").size(11))
+                        .on_press(Message::SaveOriginal(post.clone()))
+                        .padding([5, 11])
+                        .style(theme::segment_button(false)),
+                    button(text("Info (i)").size(11))
+                        .on_press(Message::ToggleInfoPanel)
+                        .padding([5, 11])
+                        .style(theme::segment_button(self.info_open)),
+                ]
+                .spacing(2)
+            )
+            .padding(4)
+            .style(theme::glass_capsule),
+            button(text("Open in 3D Studio").size(12))
+                .on_press(Message::OpenPostInStudio(post.clone()))
+                .padding([7, 14])
+                .style(theme::accent_button),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .padding(14);
+
+        let canvas = container(image_el)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(theme::studio_backdrop);
+
+        let mut overlay = column![top_bar];
+        if self.info_open {
+            let mut tags_col = column![].spacing(6);
+            let tags: Vec<String> = post
+                .tags
+                .split_whitespace()
+                .take(36)
+                .map(|s| s.to_string())
+                .collect();
+            for chunk in tags.chunks(2) {
+                let mut r = row![].spacing(6);
+                for t in chunk {
+                    r = r.push(
+                        button(text(t.clone()).size(11))
+                            .on_press(Message::SearchByTag(t.clone()))
+                            .padding([4, 10])
+                            .style(theme::tag_chip),
+                    );
+                }
+                tags_col = tags_col.push(r);
+            }
+
+            let mut info_rows = column![
+                info_kv("Source", post.host.label().to_string()),
+                info_kv("Resolution", format!("{} × {}", post.width, post.height)),
+                info_kv("Rating", post.rating.to_uppercase()),
+                info_kv("Score", post.score.to_string()),
+            ]
+            .spacing(6)
+            .padding(12);
+            if let Some(src_url) = post.normalized_source_url() {
+                info_rows = info_rows
+                    .push(container(Space::new().height(1)).width(Length::Fill).style(theme::hairline))
+                    .push(text(src_url).size(10).color(theme::ACCENT_BLUE));
+            }
+
+            let info_panel = container(
+                scrollable(
+                    column![
+                        text("INFO").size(10).color(theme::TEXT_MUTED),
+                        container(info_rows).width(Length::Fill).style(theme::inset_card),
+                        text("TAGS (click to search)").size(10).color(theme::TEXT_MUTED),
+                        tags_col,
+                        text("Keys: ←/→ Step · F Fav · Space 3D").size(10).color(theme::TEXT_MUTED),
+                    ]
+                    .spacing(10)
+                    .padding(14),
+                ),
+            )
+            .width(Length::Fixed(296.0))
+            .height(Length::Fill)
+            .style(theme::glass_panel);
+
+            overlay = overlay.push(
+                row![
+                    Space::new().width(Length::Fill),
+                    container(info_panel).padding(Padding::new(0.0).right(14).bottom(14)),
+                ]
+                .height(Length::Fill),
+            );
+        } else {
+            overlay = overlay.push(Space::new().height(Length::Fill));
+        }
+
+        if !self.scene.has_real_depth() && !self.depth_pro2_running {
+            overlay = overlay.push(
+                container(
+                    container(
+                        row![
+                            text("2D Flat Image — No fake depth used.").size(12).color(Color::WHITE),
+                            button(text("Generate Depth Pro 2").size(11))
+                                .on_press(Message::GenerateDepthPro2)
+                                .padding([5, 11])
+                                .style(theme::accent_button),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .padding([8, 14]),
+                    )
+                    .style(theme::glass_capsule),
+                )
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .padding(Padding::new(0.0).bottom(18)),
+            );
+        } else if self.params.camera_mode == CameraMode::Free3D && !self.depth_pro2_running {
+            overlay = overlay.push(
+                container(
+                    container(
+                        row![
+                            text("Free 3D · Drag: Orbit · Right/Shift+Drag: Pan · Scroll: Zoom · WASD/QE: Fly")
+                                .size(11)
+                                .color(theme::TEXT_SECONDARY),
+                            button(text("Reset Cam (R)").size(10))
+                                .on_press(Message::ResetFreeCamera)
+                                .padding([3, 9])
+                                .style(theme::segment_button(false)),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .padding([6, 14]),
+                    )
+                    .style(theme::glass_capsule),
+                )
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .padding(Padding::new(0.0).bottom(16)),
+            );
+        }
+
+        stack![canvas, overlay]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn view_settings(&self) -> Element<'_, Message> {
+        let left_pad = if self.sidebar_open { 248.0 } else { 14.0 };
+        let cache_dir = torch_checkpoints_dir();
+        let total_sz = format_bytes(total_cache_bytes(&self.depth_models));
+        let runner_status = match find_depth_pro2_runner() {
+            Some((py, _)) => format!("Ready · {}", py.display()),
+            None => "Missing .venv or scripts/depth_pro2_export.py".to_string(),
+        };
+
+        let toolbar = row![
+            Space::new().width(Length::Fixed(left_pad)),
+            container(
+                row![
+                    button(text(if self.sidebar_open { "◧" } else { "☰" }).size(13))
+                        .on_press(Message::ToggleSidebar)
+                        .padding([4, 9])
+                        .style(theme::segment_button(false)),
+                    text("Depth Pro 2 Settings").size(14).color(Color::WHITE),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .padding([5, 12])
+            )
+            .style(theme::glass_capsule),
+            Space::new().width(Length::Fill),
+            container(
+                row![
+                    button(text("Refresh").size(11))
+                        .on_press(Message::RefreshDepthModels)
+                        .padding([5, 11])
+                        .style(theme::segment_button(false)),
+                    button(text("Open Cache Folder").size(11))
+                        .on_press(Message::OpenDepthCacheFolder)
+                        .padding([5, 11])
+                        .style(theme::segment_button(false)),
+                ]
+                .spacing(3)
+            )
+            .padding(4)
+            .style(theme::glass_capsule),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .padding(Padding::from([12, 14]));
+
+        let mut models_col = column![
+            text("MODEL WEIGHTS").size(10).color(theme::TEXT_MUTED),
+        ]
+        .spacing(8);
+
+        for m in &self.depth_models {
+            let is_installed = m.installed_path.is_some();
+            let is_active = self.selected_depth_model == m.id;
+            let is_downloading = self.downloading_model.as_deref() == Some(m.id);
+            let dot_col = if is_installed {
+                theme::STATUS_GREEN
+            } else {
+                theme::TEXT_MUTED
+            };
+
+            let mut actions = row![].spacing(6).align_y(Alignment::Center);
+            if !m.is_shared {
+                actions = actions.push(
+                    button(text(if is_active { "Active" } else { "Use" }).size(11))
+                        .on_press(Message::SelectDepthModel(m.id.to_string()))
+                        .padding([5, 12])
+                        .style(if is_active {
+                            theme::accent_button
+                        } else {
+                            theme::glass_button
+                        }),
+                );
+            }
+            if !is_installed && !m.is_shared {
+                let busy = self.downloading_model.is_some() || self.depth_pro2_running;
+                actions = actions.push(
+                    button(text(if is_downloading { "Downloading…" } else { "Download" }).size(11))
+                        .on_press_maybe((!busy).then_some(Message::DownloadDepthModel(m.id.to_string())))
+                        .padding([5, 12])
+                        .style(theme::glass_button),
+                );
+            }
+            if let Some(ref p) = m.installed_path {
+                actions = actions.push(
+                    button(text("Delete").size(11))
+                        .on_press(Message::DeleteDepthModel(p.clone()))
+                        .padding([5, 11])
+                        .style(theme::glass_button),
+                );
+            }
+
+            let size_label = if is_installed {
+                format_bytes(m.installed_bytes)
+            } else {
+                format!("{} (not downloaded)", m.approx_size)
+            };
+
+            models_col = models_col.push(
+                container(
+                    row![
+                        container(Space::new().width(8).height(8)).style(move |_| {
+                            container::Style {
+                                background: Some(iced::Background::Color(dot_col)),
+                                border: iced::Border {
+                                    radius: 999.0.into(),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            }
+                        }),
+                        column![
+                            row![
+                                text(m.label).size(13).color(Color::WHITE),
+                                text(size_label).size(11).color(theme::TEXT_SECONDARY),
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                            text(m.desc).size(11).color(theme::TEXT_MUTED),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        actions,
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .padding(12),
+                )
+                .width(Length::Fill)
+                .style(theme::inset_card),
+            );
+        }
+
+        let mut body = column![
+            container(
+                column![
+                    text("ENVIRONMENT").size(10).color(theme::TEXT_MUTED),
+                    info_kv("Python Runner", runner_status),
+                    info_kv("Active Preset", self.selected_depth_model.clone()),
+                    info_kv("Cache Directory", cache_dir.to_string_lossy().into_owned()),
+                    info_kv("Total Cached Size", total_sz),
+                ]
+                .spacing(6)
+                .padding(14),
+            )
+            .width(Length::Fill)
+            .style(theme::inset_card),
+        ]
+        .spacing(12);
+
+        if let Some(ref dl_id) = self.downloading_model {
+            const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            let spin = SPIN[self.spinner_frame % SPIN.len()];
+            body = body.push(
+                container(
+                    column![
+                        row![
+                            text(format!("{spin}  Downloading {dl_id} — {}", self.depth_stage))
+                                .size(12)
+                                .color(Color::WHITE),
+                            Space::new().width(Length::Fill),
+                            text(format!("{:.0}%", self.depth_progress))
+                                .size(11)
+                                .color(theme::TEXT_SECONDARY),
+                        ],
+                        progress_bar(0.0..=100.0, self.depth_progress)
+                            .length(Length::Fill)
+                            .girth(Length::Fixed(6.0))
+                            .style(theme::apple_progress_bar),
+                    ]
+                    .spacing(6)
+                    .padding(12),
+                )
+                .width(Length::Fill)
+                .style(theme::glass_panel),
+            );
+        }
+
+        body = body.push(models_col).push(
+            container(
+                column![
+                    text("LICENSE NOTICE").size(10).color(theme::TEXT_MUTED),
+                    text(
+                        "pr² source code is licensed under MIT. Optional external Apple Depth Pro 2 weights are downloaded directly to your local torch cache and remain governed by Apple's Research-Only LICENSE_MODEL."
+                    )
+                    .size(11)
+                    .color(theme::TEXT_SECONDARY),
+                ]
+                .spacing(4)
+                .padding(12),
+            )
+            .width(Length::Fill)
+            .style(theme::inset_card),
+        );
+
+        container(
+            column![
+                toolbar,
+                scrollable(
+                    container(body)
+                        .padding(Padding::new(0.0).left(left_pad).right(14).bottom(24))
+                        .width(Length::Fill),
+                )
+                .height(Length::Fill),
+            ]
+            .spacing(6),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::grid_backdrop)
+        .into()
+    }
+}
+
+fn sidebar_row<'a>(label: impl Into<String>, active: bool, nav: NavPage) -> Element<'a, Message> {
+    button(
+        row![text(label.into()).size(12.5)]
+            .width(Length::Fill)
+            .align_y(Alignment::Center),
+    )
+    .on_press(Message::Navigate(nav))
+    .padding([6, 10])
+    .width(Length::Fill)
+    .style(theme::sidebar_item(active))
+    .into()
+}
+
+fn seg_pill<'a>(label: &'a str, active: bool, msg: Message) -> Element<'a, Message> {
+    button(text(label).size(11))
+        .on_press(msg)
+        .padding([5, 11])
+        .style(theme::segment_button(active))
+        .into()
+}
+
+/// Segment pill with a hover tooltip explaining what the option does.
+fn tip_pill<'a>(label: &'a str, active: bool, msg: Message, tip: &'static str) -> Element<'a, Message> {
+    tooltip(
+        seg_pill(label, active, msg),
+        container(text(tip).size(11).color(theme::TEXT_PRIMARY))
+            .max_width(300)
+            .padding([8, 10])
+            .style(theme::glass_capsule),
+        tooltip::Position::Bottom,
+    )
+    .gap(6)
+    .into()
+}
+
+fn thin_slider<'a>(
+    label: &'a str,
+    val_text: String,
+    range: std::ops::RangeInclusive<f32>,
+    value: f32,
+    step: f32,
+    on_change: fn(f32) -> Message,
+) -> Element<'a, Message> {
+    column![
+        row![
+            text(label).size(11).color(theme::TEXT_PRIMARY),
+            Space::new().width(Length::Fill),
+            text(val_text).size(11).color(theme::TEXT_SECONDARY),
+        ],
+        slider(range, value, on_change)
+            .step(step)
+            .style(theme::apple_slider),
+    ]
+    .spacing(3)
+    .into()
+}
+
+fn info_kv<'a>(k: &'a str, v: String) -> Element<'a, Message> {
+    row![
+        text(k).size(11).color(theme::TEXT_MUTED),
+        Space::new().width(Length::Fill),
+        text(v).size(11).color(theme::TEXT_PRIMARY),
+    ]
+    .into()
+}
+
+fn send_ipc_command(cmd: &DaemonCommand) -> anyhow::Result<Option<String>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixStream;
+        let mut stream = UnixStream::connect(ipc_endpoint())?;
+        stream.set_read_timeout(Some(Duration::from_millis(350)))?;
+        let line = serde_json::to_string(cmd)?;
+        writeln!(stream, "{line}")?;
+        stream.flush()?;
+        let mut resp = String::new();
+        let mut reader = BufReader::new(stream);
+        let _ = reader.read_line(&mut resp);
+        Ok(if resp.trim().is_empty() {
+            None
+        } else {
+            Some(resp)
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cmd;
+        anyhow::bail!("Windows Named Pipe IPC client not wired yet")
+    }
+}
+
+async fn query_daemon_status() -> Option<DaemonStatus> {
+    let resp = send_ipc_command(&DaemonCommand::GetStatus).ok()??;
+    serde_json::from_str(resp.trim()).ok()
+}
+
+fn find_depth_pro2_runner() -> Option<(PathBuf, PathBuf)> {
+    let mut script_candidates = vec![PathBuf::from("scripts/depth_pro2_export.py")];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(p) = exe.parent() {
+            script_candidates.push(p.join("scripts/depth_pro2_export.py"));
+            script_candidates.push(p.join("../../scripts/depth_pro2_export.py"));
+            script_candidates.push(p.join("../../../scripts/depth_pro2_export.py"));
+        }
+    }
+    script_candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/depth_pro2_export.py"));
+    let script = script_candidates.into_iter().find(|p| p.is_file())?;
+
+    let mut py_candidates = Vec::new();
+    if let Ok(env_py) = std::env::var("PR2_PYTHON") {
+        py_candidates.push(PathBuf::from(env_py));
+    }
+    let venv_rel = if cfg!(windows) {
+        ".venv/Scripts/python.exe"
+    } else {
+        ".venv/bin/python"
+    };
+    py_candidates.push(PathBuf::from(venv_rel));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(p) = exe.parent() {
+            py_candidates.push(p.join(venv_rel));
+            py_candidates.push(p.join("../..").join(venv_rel));
+        }
+    }
+    py_candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(venv_rel));
+
+    let python = py_candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }));
+
+    Some((python, script))
+}
+
+async fn run_depth_pro2_job(
+    python: PathBuf,
+    script: PathBuf,
+    model_name: String,
+    progress_file: PathBuf,
+    scene: Arc<SceneAsset>,
+    job_dir: PathBuf,
+) -> anyhow::Result<(
+    SceneAsset,
+    Option<(PathBuf, PathBuf)>,
+    Option<(PathBuf, PathBuf)>,
+)> {
+    tokio::task::spawn_blocking({
+        let scene = Arc::clone(&scene);
+        let job_dir = job_dir.clone();
+        move || -> anyhow::Result<()> {
+            std::fs::create_dir_all(&job_dir)?;
+            if scene.layers.len() >= 2 {
+                let bg = &scene.layers[0];
+                let fg = &scene.layers[1];
+                let bg_img = image::RgbaImage::from_raw(bg.width, bg.height, bg.color_rgba.clone())
+                    .ok_or_else(|| anyhow::anyhow!("Invalid BG buffer"))?;
+                let fg_img = image::RgbaImage::from_raw(fg.width, fg.height, fg.color_rgba.clone())
+                    .ok_or_else(|| anyhow::anyhow!("Invalid FG buffer"))?;
+                bg_img.save(job_dir.join("bg_color.png"))?;
+                fg_img.save(job_dir.join("fg_color.png"))?;
+            } else if let Some(l0) = scene.layers.first() {
+                let img = image::RgbaImage::from_raw(l0.width, l0.height, l0.color_rgba.clone())
+                    .ok_or_else(|| anyhow::anyhow!("Invalid layer buffer"))?;
+                img.save(job_dir.join("color.png"))?;
+            }
+            Ok(())
+        }
+    })
+    .await??;
+
+    let mut cmd = tokio::process::Command::new(&python);
+    cmd.env("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+        .arg(&script)
+        .arg("--model")
+        .arg(&model_name)
+        .arg("--progress-file")
+        .arg(&progress_file);
+
+    let is_two_layer = scene.layers.len() >= 2;
+    if is_two_layer {
+        cmd.arg("--bg")
+            .arg(job_dir.join("bg_color.png"))
+            .arg("--fg")
+            .arg(job_dir.join("fg_color.png"))
+            .arg("--out-dir")
+            .arg(&job_dir);
+    } else {
+        cmd.arg("--input")
+            .arg(job_dir.join("color.png"))
+            .arg("--out-depth")
+            .arg(job_dir.join("depth.png"));
+        if scene.layers.first().is_some_and(|l| l.is_foreground) {
+            cmd.arg("--foreground");
+        }
+    }
+
+    let output = cmd.output().await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: String = stderr
+            .lines()
+            .rev()
+            .take(3)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        anyhow::bail!("{}", if tail.is_empty() { "depth_pro2_export.py failed".into() } else { tail });
+    }
+
+    let estimated_fov_deg = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|l| l.strip_prefix("FOV_Y_DEG="))
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .map(|f| f.clamp(16.0, 82.0));
+
+    let mut out_layers = Vec::new();
+    let (bg_paths, fg_paths) = if is_two_layer {
+        let bc = job_dir.join("bg_color.png");
+        let bd = job_dir.join("bg_depth.png");
+        let fc = job_dir.join("fg_color.png");
+        let fd = job_dir.join("fg_depth.png");
+        out_layers.push(load_layer_pair(
+            &scene.layers[0].name,
+            &bc,
+            &bd,
+            DepthEncoding::KantaiRg16,
+            false,
+        )?);
+        out_layers.push(load_layer_pair(
+            &scene.layers[1].name,
+            &fc,
+            &fd,
+            DepthEncoding::KantaiRg16,
+            true,
+        )?);
+        (Some((bc, bd)), Some((fc, fd)))
+    } else {
+        let c = job_dir.join("color.png");
+        let d = job_dir.join("depth.png");
+        let is_fg = scene.layers.first().is_some_and(|l| l.is_foreground);
+        let name = scene
+            .layers
+            .first()
+            .map(|l| l.name.clone())
+            .unwrap_or_else(|| "Layer 0".into());
+        out_layers.push(load_layer_pair(name, &c, &d, DepthEncoding::KantaiRg16, is_fg)?);
+        if is_fg {
+            (None, Some((c, d)))
+        } else {
+            (Some((c, d)), None)
+        }
+    };
+
+    Ok((
+        SceneAsset {
+            name: scene.name.clone(),
+            layers: out_layers,
+            estimated_fov_deg,
+        },
+        bg_paths,
+        fg_paths,
+    ))
+}
+
+fn main() -> iced::Result {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    iced::application(Pr2App::new, Pr2App::update, Pr2App::view)
+        .title("pr²")
+        .theme(Theme::Dark)
+        .subscription(Pr2App::subscription)
+        .window_size((1360.0, 820.0))
+        .run()
+}

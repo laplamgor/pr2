@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pr2-core",
+    "crates/pr2-render",
+    "crates/pr2-platform",
+    "crates/pr2-daemon",
+    "crates/pr2-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+bytemuck = { version = "1.21", features = ["derive"] }
+dirs = "6"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+pollster = "0.4"
+raw-window-handle = "0.6"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "io-util", "net", "process", "time", "sync"] }
+wgpu = "27"
+iced = { version = "0.14", features = ["wgpu", "tokio", "image", "canvas"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rfd = "0.15"
+log = "0.4"
+env_logger = "0.11"
+
+# macOS native desktop wallpaper host
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSGeometry", "NSProcessInfo", "NSString", "NSThread", "NSRunLoop", "NSDate"] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSColor",
+    "NSEvent",
+    "NSGraphics",
+    "NSResponder",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+] }
+objc2-core-graphics = { version = "0.3", features = ["CGWindowLevel"] }
+
+# Windows 11 24H2+ native desktop wallpaper host
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# Internal workspace crates
+pr2-core = { path = "crates/pr2-core" }
+pr2-render = { path = "crates/pr2-render" }
+pr2-platform = { path = "crates/pr2-platform" }

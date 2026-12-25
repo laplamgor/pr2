@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+"""Generate real Depth Pro 2 H+ inverse-depth disparity maps for pr2.
+
+Upgrades over the initial helper:
+  - Uses true projective inverse-depth disparity (1.0 / depth_m), matching
+    how real 3D camera parallax behaves across landscape + foreground.
+  - Composites RGBA inputs over solid white before inference and applies
+    kantai3d-depth-gen's 3x3 median + outward 5px silhouette edge bleed so
+    POM / 3DGS rays never hit a 0-depth cliff around fine anime hair strands.
+  - Supports single-image mode (called by pr2-app Studio's in-app button),
+    2-layer BG+FG mode (reusing one loaded model instance), and legacy
+    positional `.pr2` bundle export.
+
+Output depth PNGs use Kantai3D-compatible 16-bit RG encoding:
+  R = high byte, G = low byte, B = 0, higher value = closer to camera.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+from typing import Optional
+
+import cv2
+import numpy as np
+from PIL import Image, ImageOps
+
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
+
+def _load_rgba_and_white_rgb(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    img = Image.open(path)
+    ImageOps.exif_transpose(img, in_place=True)
+    rgba = np.array(img.convert("RGBA"))
+    alpha = rgba[..., 3]
+    a = alpha[..., None].astype(np.float32) / 255.0
+    rgb = (rgba[..., :3] * a + 255.0 * (1.0 - a)).astype(np.uint8)
+    return rgba, rgb, alpha
+
+
+def _foreground_edge_bleed(value: np.ndarray, alpha: np.ndarray, bleed: int = 5) -> np.ndarray:
+    """Denoise edge depth & bleed foreground depth outward over transparent border."""
+    v = value.astype(np.float32, copy=False)
+    sprite = alpha > 24
+    if not np.any(sprite) or np.all(sprite):
+        return v
+
+    h, w = alpha.shape
+    d_out = cv2.distanceTransform((~sprite).astype(np.uint8), cv2.DIST_L2, 5)
+    # 3x3 median denoise inside opaque region to suppress single-pixel hair spikes.
+    v_u16 = np.clip(np.rint(v * 65535.0), 0, 65535).astype(np.uint16)
+    med = cv2.medianBlur(v_u16, 3).astype(np.float32) / 65535.0
+    out = np.where(sprite, med, 0.0)
+
+    # Nearest foreground depth propagation outward across the bleed band.
+    cur = out.copy()
+    mask = sprite.copy()
+    for _ in range(bleed):
+        prev = cur
+        prev_mask = mask
+        best_val = prev.copy()
+        best_mask = prev_mask.copy()
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dx == 0 and dy == 0:
+                    continue
+                shifted_v = np.roll(np.roll(prev, dy, axis=0), dx, axis=1)
+                shifted_m = np.roll(np.roll(prev_mask, dy, axis=0), dx, axis=1)
+                take = (~best_mask) & shifted_m
+                best_val = np.where(take, shifted_v, best_val)
+                best_mask = best_mask | shifted_m
+        cur = best_val
+        mask = best_mask
+
+    in_band = (~sprite) & (d_out <= float(bleed))
+    out = np.where(in_band, cur, out)
+    out[(~sprite) & (d_out > float(bleed))] = 0.0
+    return out
+
+
+def depth_to_disparity_norm(
+    depth_m: np.ndarray,
+    alpha: np.ndarray,
+    min_d: float,
+    max_d: float,
+    is_foreground: bool,
+    gamma: float = 0.85,
+) -> np.ndarray:
+    """Convert metric depth (smaller=closer) to normalized disparity in [min_d, max_d]."""
+    sprite = alpha > 24 if np.any(alpha < 245) else np.ones(depth_m.shape, dtype=bool)
+    finite = np.isfinite(depth_m) & (depth_m > 1e-4)
+    valid = sprite & finite
+    if not np.any(valid):
+        return np.full(depth_m.shape, (min_d + max_d) * 0.5, dtype=np.float32)
+
+    safe_depth = np.where(finite, np.maximum(depth_m, 1e-3), np.nanmax(depth_m[valid]))
+    disp = 1.0 / safe_depth
+    vals = disp[valid]
+    lo, hi = (float(x) for x in np.percentile(vals, [0.5, 99.5]))
+    span = max(hi - lo, 1e-6)
+    norm = np.clip((disp - lo) / span, 0.0, 1.0)
+    # Gentle gamma lifts mid-ground (town/bay) separation on wide landscapes.
+    if gamma != 1.0:
+        norm = np.power(norm, gamma)
+
+    mapped = (min_d + norm * (max_d - min_d)).astype(np.float32)
+    if is_foreground and np.any(alpha < 245):
+        mapped = _foreground_edge_bleed(mapped, alpha, bleed=5)
+    return np.clip(mapped, 0.0, 1.0)
+
+
+def encode_rg16_bgr(norm_depth: np.ndarray) -> np.ndarray:
+    v16 = np.rint(np.clip(norm_depth, 0.0, 1.0) * 65535.0).astype(np.uint16)
+    r = (v16 >> 8).astype(np.uint8)
+    g = (v16 & 0xFF).astype(np.uint8)
+    b = np.zeros_like(r)
+    return np.stack([b, g, r], axis=-1)
+
+
+def _write_progress(progress_file: Optional[Path], pct: int, stage: str) -> None:
+    if progress_file is None:
+        return
+    try:
+        progress_file.parent.mkdir(parents=True, exist_ok=True)
+        progress_file.write_text(f"{pct}|{stage}\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def load_depth_pro2(model_name: str, progress_file: Optional[Path] = None):
+    import depth_pro_2
+    import torch
+
+    if torch.cuda.is_available():
+        device = torch.device("cuda")
+    elif torch.backends.mps.is_available():
+        device = torch.device("mps")
+    else:
+        device = torch.device("cpu")
+    _write_progress(progress_file, 15, f"Loading {model_name} on {device}...")
+    print(f"[depth_pro_2] Loading {model_name} on {device}...", flush=True)
+    model, transform = depth_pro_2.create_model_and_transforms(model_name, device=device)
+    model.eval()
+    _write_progress(progress_file, 35, f"Model {model_name} ready on {device}")
+    return model, transform, device
+
+
+def infer_and_save(
+    model,
+    transform,
+    device,
+    input_path: Path,
+    out_depth_path: Path,
+    min_d: float,
+    max_d: float,
+    is_foreground: bool,
+    gamma: float,
+    viz_path: Optional[Path] = None,
+    emit_fov: bool = False,
+) -> tuple[np.ndarray, Optional[float]]:
+    import torch
+
+    rgba, rgb, alpha = _load_rgba_and_white_rgb(input_path)
+    with torch.no_grad():
+        pred = model.infer(transform(rgb))
+    depth_m = pred["depth"].float().cpu().numpy()
+
+    fov_y_deg: Optional[float] = None
+    f_px = pred.get("focallength_px")
+    if f_px is not None:
+        try:
+            f_val = float(f_px.item() if hasattr(f_px, "item") else f_px)
+            if math.isfinite(f_val) and f_val > 1.0:
+                raw_fov = math.degrees(2.0 * math.atan((rgba.shape[0] * 0.5) / f_val))
+                fov_y_deg = max(16.0, min(82.0, raw_fov))
+                if emit_fov:
+                    print(f"FOV_Y_DEG={fov_y_deg:.2f}", flush=True)
+        except Exception:
+            fov_y_deg = None
+
+    norm = depth_to_disparity_norm(
+        depth_m=depth_m,
+        alpha=alpha,
+        min_d=min_d,
+        max_d=max_d,
+        is_foreground=is_foreground,
+        gamma=gamma,
+    )
+    out_depth_path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_depth_path), encode_rg16_bgr(norm))
+
+    if viz_path is not None:
+        viz_path.parent.mkdir(parents=True, exist_ok=True)
+        gray = np.clip(np.rint(norm * 255.0), 0, 255).astype(np.uint8)
+        cv2.imwrite(str(viz_path), gray)
+
+    print(
+        f"[depth_pro_2] Saved {out_depth_path} ({rgba.shape[1]}x{rgba.shape[0]}, "
+        f"disparity [{min_d:.2f}, {max_d:.2f}]"
+        f"{f', fov_y={fov_y_deg:.1f}°' if fov_y_deg is not None else ''})",
+        flush=True,
+    )
+    return rgba, fov_y_deg
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate Depth Pro 2 H+ 16-bit RG depth maps")
+    parser.add_argument("positional_input", nargs="?", type=Path, help="Optional legacy input image")
+    parser.add_argument("positional_out", nargs="?", type=Path, help="Optional legacy output .pr2 dir")
+    parser.add_argument("--input", type=Path, help="Single-image input path")
+    parser.add_argument("--out-depth", type=Path, help="Single-image output RG16 depth PNG path")
+    parser.add_argument("--foreground", action="store_true", help="Apply foreground RGBA edge bleed")
+    parser.add_argument("--bg", type=Path, help="2-layer background color image")
+    parser.add_argument("--fg", type=Path, help="2-layer foreground RGBA character image")
+    parser.add_argument("--out-dir", type=Path, help="2-layer output directory")
+    parser.add_argument("--viz-dir", type=Path, help="Optional directory for grayscale preview PNGs")
+    parser.add_argument("--model", default="depthpro2-h", help="Depth Pro 2 model preset")
+    parser.add_argument("--progress-file", type=Path, help="Optional file receiving '<pct>|<stage>' updates")
+    parser.add_argument("--download-only", action="store_true", help="Download/verify model weights and exit")
+    args = parser.parse_args()
+
+    _write_progress(args.progress_file, 5, f"Initializing Python & {args.model}...")
+    model, transform, device = load_depth_pro2(args.model, args.progress_file)
+
+    if args.download_only:
+        _write_progress(args.progress_file, 100, f"Downloaded {args.model}")
+        print(f"[depth_pro_2] Model {args.model} ready.", flush=True)
+        return
+
+    if args.bg and args.fg and args.out_dir:
+        viz_bg = args.viz_dir / "bg_depth_viz.png" if args.viz_dir else None
+        viz_fg = args.viz_dir / "fg_depth_viz.png" if args.viz_dir else None
+        _write_progress(args.progress_file, 45, "Estimating background depth...")
+        infer_and_save(
+            model, transform, device,
+            args.bg, args.out_dir / "bg_depth.png",
+            min_d=0.04, max_d=0.72, is_foreground=False, gamma=0.80, viz_path=viz_bg, emit_fov=True,
+        )
+        _write_progress(args.progress_file, 75, "Estimating foreground character depth...")
+        infer_and_save(
+            model, transform, device,
+            args.fg, args.out_dir / "fg_depth.png",
+            min_d=0.75, max_d=0.97, is_foreground=True, gamma=1.0, viz_path=viz_fg, emit_fov=False,
+        )
+        _write_progress(args.progress_file, 100, "Complete")
+        return
+
+    if args.input and args.out_depth:
+        viz = args.viz_dir / f"{args.out_depth.stem}_viz.png" if args.viz_dir else None
+        _write_progress(args.progress_file, 50, "Estimating image depth...")
+        infer_and_save(
+            model, transform, device,
+            args.input, args.out_depth,
+            min_d=0.04, max_d=0.96, is_foreground=args.foreground, gamma=0.85, viz_path=viz, emit_fov=True,
+        )
+        _write_progress(args.progress_file, 100, "Complete")
+        return
+
+    if args.positional_input and args.positional_out:
+        out_dir = args.positional_out
+        out_dir.mkdir(parents=True, exist_ok=True)
+        rgba, fov_y_deg = infer_and_save(
+            model, transform, device,
+            args.positional_input, out_dir / "depth.png",
+            min_d=0.04, max_d=0.96, is_foreground=True, gamma=0.85, emit_fov=True,
+        )
+        Image.fromarray(rgba, mode="RGBA").save(out_dir / "color.png")
+        manifest = {
+            "name": args.positional_input.stem,
+            "layers": [
+                {
+                    "name": "Layer 0",
+                    "color_path": "color.png",
+                    "depth_path": "depth.png",
+                    "encoding": "kantai_rg16",
+                    "is_foreground": bool(np.any(rgba[..., 3] < 250)),
+                    "depth_scale": 1.0,
+                    "z_offset": 0.0,
+                }
+            ],
+            "params": {
+                "tech": "mip_splat",
+                "projection": "perspective",
+                "infill": "diffusion",
+                "display_mode": "color",
+                "strength": 0.055,
+                "focus": 0.50,
+                "zoom": 1.0,
+                "splat_scale": 1.0,
+                "fov_deg": round(fov_y_deg, 2) if fov_y_deg is not None else 38.0,
+                "dof_strength": 0.35,
+                "breathing": 0.15,
+                "target_fps": 30,
+            },
+        }
+        (out_dir / "scene.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        print(f"[depth_pro_2] Exported .pr2 scene bundle to {out_dir}", flush=True)
+        return
+
+    parser.error("Provide --input/--out-depth, --bg/--fg/--out-dir, or positional input output_dir")
+
+
+if __name__ == "__main__":
+    main()

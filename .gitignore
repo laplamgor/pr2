@@ -1,0 +1,22 @@
+# Rust build artifacts
+/target/
+
+# OS metadata
+.DS_Store
+**/.DS_Store
+
+# Local Python environment
+/.venv/
+**/__pycache__/
+*.pyc
+
+# Non-commercial / external model weights (BYOM — never commit)
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+*.bin
+
+# Demo depth maps generated with Depth Pro 2 (non-commercial LICENSE_MODEL)
+assets/demo/
