@@ -1,4 +1,4 @@
-use iced::widget::{button, container, progress_bar, slider};
+use iced::widget::{button, container, progress_bar, slider, text_input};
 use iced::{Background, Border, Color, Shadow, Theme, Vector};
 
 // macOS Photos v12 ("Liquid Glass") dark palette
@@ -277,5 +277,30 @@ pub fn apple_progress_bar(_theme: &Theme) -> progress_bar::Style {
             width: 0.0,
             radius: 999.0.into(),
         },
+    }
+}
+
+/// Seamless pill-shaped search input inside a Liquid Glass capsule.
+pub fn glass_search_input(_theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let (bg, border_color, border_width) = match status {
+        text_input::Status::Active | text_input::Status::Disabled => {
+            (Color::TRANSPARENT, Color::TRANSPARENT, 0.0)
+        }
+        text_input::Status::Hovered => (rgba(255, 255, 255, 0.06), Color::TRANSPARENT, 0.0),
+        text_input::Status::Focused { .. } => {
+            (rgba(255, 255, 255, 0.06), rgba(10, 132, 255, 0.55), 1.0)
+        }
+    };
+    text_input::Style {
+        background: Background::Color(bg),
+        border: Border {
+            color: border_color,
+            width: border_width,
+            radius: 999.0.into(),
+        },
+        icon: TEXT_MUTED,
+        placeholder: TEXT_MUTED,
+        value: TEXT_PRIMARY,
+        selection: rgba(10, 132, 255, 0.40),
     }
 }

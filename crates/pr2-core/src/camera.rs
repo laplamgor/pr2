@@ -268,16 +268,7 @@ pub fn build_camera_matrices(
     } else {
         0.5
     };
-    // Smooth quadratic overscan (C² at center — no V-shape cusp when crossing x=0/y=0).
-    let tilt_sq =
-        (parallax_offset[0] * parallax_offset[0] + parallax_offset[1] * parallax_offset[1]).min(1.0);
-    let effective_zoom = match (camera_mode, projection) {
-        (CameraMode::Wallpaper, ProjectionMode::Perspective) => {
-            zoom * (1.0 + tilt_sq * (strength * 3.8).max(0.22))
-        }
-        _ => zoom,
-    };
-    let half_h = half_h_fit / effective_zoom;
+    let half_h = half_h_fit / zoom;
     let half_w = half_h * canvas_aspect;
 
     let fov_rad = fov_deg.clamp(12.0, 90.0).to_radians();
@@ -318,9 +309,13 @@ pub fn build_camera_matrices(
             let back = [sy * cp, -sp, cy * cp];
 
             let off0 = [-pivot[0], -pivot[1], base_dist - pivot[2]];
+            let excess_x = (tex_aspect * 0.5 - half_w).max(0.0);
+            let excess_y = (0.5 - half_h).max(0.0);
+            let pan_x = (parallax_offset[0] * 0.65).clamp(-0.85, 0.85) * excess_x;
+            let pan_y = (-parallax_offset[1] * 0.65).clamp(-0.85, 0.85) * excess_y;
             let eye = [
-                pivot[0] + right[0] * off0[0] + up[0] * off0[1] + back[0] * off0[2],
-                pivot[1] + right[1] * off0[0] + up[1] * off0[1] + back[1] * off0[2],
+                pivot[0] + right[0] * off0[0] + up[0] * off0[1] + back[0] * off0[2] + pan_x,
+                pivot[1] + right[1] * off0[0] + up[1] * off0[1] + back[1] * off0[2] + pan_y,
                 pivot[2] + right[2] * off0[0] + up[2] * off0[1] + back[2] * off0[2],
             ];
             let v = [
@@ -621,14 +616,13 @@ mod tests {
     }
 
     #[test]
-    fn wallpaper_zoom_is_smooth_across_center() {
+    fn wallpaper_zoom_stays_constant_across_cursor_movement() {
         let fc = FreeCamera::default();
-        let eps = 0.005;
-        let dist = |x: f32| {
+        let dist = |offset: [f32; 2]| {
             build_camera_matrices(
                 CameraMode::Wallpaper,
                 ProjectionMode::Perspective,
-                [x, 0.0],
+                offset,
                 &fc,
                 16.0 / 9.0,
                 16.0 / 9.0,
@@ -640,10 +634,108 @@ mod tests {
             )
             .base_dist
         };
-        let d0 = dist(0.0);
-        let dp = dist(eps);
-        let dm = dist(-eps);
-        assert!((dp - dm).abs() < 1e-5, "zoom must be symmetric");
-        assert!((dp - d0).abs() < 1e-4, "no V-cusp at center: {d0} vs {dp}");
+        let d0 = dist([0.0, 0.0]);
+        let d1 = dist([0.8, 0.0]);
+        let d2 = dist([-1.0, 1.0]);
+        assert!((d1 - d0).abs() < 1e-6, "zoom drifted at [0.8, 0.0]: {d0} vs {d1}");
+        assert!((d2 - d0).abs() < 1e-6, "zoom drifted at [-1.0, 1.0]: {d0} vs {d2}");
+    }
+
+    #[test]
+    fn aspect_mismatch_pans_within_excess_bounds() {
+        let fc = FreeCamera::default();
+        let canvas_w = 16.0f32 / 9.0;
+        let max_yaw = 0.09f32;
+        let max_pitch = max_yaw * (1.0 / canvas_w);
+        let orbit_xy = |offset: [f32; 2], base_dist: f32| {
+            let yaw = -offset[0] * max_yaw;
+            let pitch = -offset[1] * max_pitch;
+            let ox = base_dist * yaw.sin() * pitch.cos();
+            let oy = -base_dist * pitch.sin();
+            (ox, oy)
+        };
+
+        // 21:9 image on 16:9 screen: horizontal excess pan only, clamped to 85% of excess.
+        let tex_wide = 21.0f32 / 9.0;
+        let half_w_wide = 0.5 * canvas_w;
+        let excess_x = (tex_wide * 0.5 - half_w_wide).max(0.0);
+        let wide_right = build_camera_matrices(
+            CameraMode::Wallpaper,
+            ProjectionMode::Orthographic,
+            [1.0, 0.0],
+            &fc,
+            canvas_w,
+            tex_wide,
+            1.0,
+            38.0,
+            0.0,
+            0.5,
+            [0.5, 0.5],
+        );
+        let (rox, roy) = orbit_xy([1.0, 0.0], wide_right.base_dist);
+        let wide_pan_x = wide_right.eye_pos[0] - rox;
+        let wide_pan_y = wide_right.eye_pos[1] - roy;
+        assert!(wide_pan_x > 0.0);
+        assert!(wide_pan_x <= excess_x);
+        assert!(wide_pan_y.abs() < 1e-6);
+
+        let wide_overshoot = build_camera_matrices(
+            CameraMode::Wallpaper,
+            ProjectionMode::Orthographic,
+            [1.5, 0.0],
+            &fc,
+            canvas_w,
+            tex_wide,
+            1.0,
+            38.0,
+            0.0,
+            0.5,
+            [0.5, 0.5],
+        );
+        let (oox, _) = orbit_xy([1.5, 0.0], wide_overshoot.base_dist);
+        let over_pan_x = wide_overshoot.eye_pos[0] - oox;
+        assert!((over_pan_x - excess_x * 0.85).abs() < 1e-5);
+
+        // 9:16 portrait image on 16:9 screen: vertical excess pan only.
+        let tex_tall = 9.0f32 / 16.0;
+        let half_h_tall = (tex_tall / canvas_w) * 0.5;
+        let excess_y = (0.5 - half_h_tall).max(0.0);
+        let tall_up = build_camera_matrices(
+            CameraMode::Wallpaper,
+            ProjectionMode::Orthographic,
+            [0.0, -1.0],
+            &fc,
+            canvas_w,
+            tex_tall,
+            1.0,
+            38.0,
+            0.0,
+            0.5,
+            [0.5, 0.5],
+        );
+        let (tox, toy) = orbit_xy([0.0, -1.0], tall_up.base_dist);
+        let tall_pan_x = tall_up.eye_pos[0] - tox;
+        let tall_pan_y = tall_up.eye_pos[1] - toy;
+        assert!(tall_pan_y > 0.0);
+        assert!(tall_pan_y <= excess_y);
+        assert!(tall_pan_x.abs() < 1e-6);
+
+        // Matching 16:9 image on 16:9 screen: zero excess pan on both axes.
+        let matched = build_camera_matrices(
+            CameraMode::Wallpaper,
+            ProjectionMode::Orthographic,
+            [1.0, -1.0],
+            &fc,
+            canvas_w,
+            canvas_w,
+            1.0,
+            38.0,
+            0.0,
+            0.5,
+            [0.5, 0.5],
+        );
+        let (mox, moy) = orbit_xy([1.0, -1.0], matched.base_dist);
+        assert!((matched.eye_pos[0] - mox).abs() < 1e-6);
+        assert!((matched.eye_pos[1] - moy).abs() < 1e-6);
     }
 }

@@ -3,8 +3,8 @@ mod preview;
 mod theme;
 
 use depth_manager::{
-    ModelPresetInfo, format_bytes, open_folder, read_progress_file, scan_models,
-    torch_checkpoints_dir, total_cache_bytes,
+    HardwareProfile, ModelPresetInfo, clean_unused_models, detect_hardware, format_bytes,
+    open_folder, read_progress_file, scan_models, torch_checkpoints_dir, total_cache_bytes,
 };
 use iced::widget::{
     Space, button, column, container, image as img, progress_bar, row, scrollable, shader, slider,
@@ -99,6 +99,7 @@ enum Message {
         result: Result<(), String>,
     },
     DeleteDepthModel(PathBuf),
+    CleanUnusedDepthModels,
     RefreshDepthModels,
     OpenDepthCacheFolder,
 
@@ -111,7 +112,7 @@ enum Message {
     SearchSubmitted,
     LoadMore,
     SetGridZoom(f32),
-    ToggleGridAspect,
+    SetGridFill(bool),
     SetAspectFilter(AspectFilter),
     SetMinRes(MinResolution),
     SetSortOrder(SortOrder),
@@ -206,6 +207,7 @@ struct Pr2App {
     depth_started_at: Option<Instant>,
     depth_progress_file: Option<PathBuf>,
     downloading_model: Option<String>,
+    hw_profile: HardwareProfile,
     spinner_frame: usize,
 
     // Booru Browser & Photos Grid
@@ -216,8 +218,8 @@ struct Pr2App {
     current_page: u32,
     loading_posts: bool,
     booru_error: Option<String>,
-    grid_zoom: f32,    // 3.0..=7.0 columns
-    grid_square: bool, // Crop (Cover) vs Justified Masonry
+    grid_zoom: f32,  // 3.0..=7.0 columns
+    grid_fill: bool, // Fill (Cover) vs Fit (Contain original aspect ratio)
     thumbs: HashMap<String, img::Handle>,
     inflight_thumbs: HashSet<String>,
     tag_suggestions: Vec<TagSuggestion>,
@@ -236,6 +238,7 @@ struct Pr2App {
     full_images: HashMap<String, img::Handle>,
     full_raw_bytes: HashMap<String, Vec<u8>>,
     loading_full: bool,
+    loading_studio_post: bool,
 }
 
 fn default_demo_paths() -> (Option<(PathBuf, PathBuf)>, Option<(PathBuf, PathBuf)>) {
@@ -389,6 +392,8 @@ impl Pr2App {
         let smart_albums = storage.list_smart_albums();
         let wp_thumbs = load_wp_thumbs(&wallpaper_history);
         let depth_models = scan_models();
+        let hw_profile = detect_hardware();
+        let default_model = hw_profile.recommended_model.to_string();
 
         let scene = Arc::new(build_demo_scene());
         let (bg_paths, fg_paths) = default_demo_paths();
@@ -431,13 +436,14 @@ impl Pr2App {
                 status_toast: summary,
                 daemon_status: None,
                 depth_pro2_running: false,
-                selected_depth_model: "depthpro2-h".to_string(),
+                selected_depth_model: default_model,
                 depth_models,
                 depth_progress: 0.0,
                 depth_stage: String::new(),
                 depth_started_at: None,
                 depth_progress_file: None,
                 downloading_model: None,
+                hw_profile,
                 spinner_frame: 0,
                 search_query: String::new(),
                 filter: PostFilter::default(),
@@ -447,7 +453,7 @@ impl Pr2App {
                 loading_posts: false,
                 booru_error: None,
                 grid_zoom: 4.5,
-                grid_square: true,
+                grid_fill: true,
                 thumbs: HashMap::new(),
                 inflight_thumbs: HashSet::new(),
                 tag_suggestions: Vec::new(),
@@ -462,6 +468,7 @@ impl Pr2App {
                 full_images: HashMap::new(),
                 full_raw_bytes: HashMap::new(),
                 loading_full: false,
+                loading_studio_post: false,
             },
             Task::perform(query_daemon_status(), Message::DaemonStatusUpdated),
         )
@@ -803,7 +810,9 @@ impl Pr2App {
                     Key::Named(Named::ArrowRight) if self.selected_post.is_some() => {
                         self.update(Message::StepDetail(1))
                     }
-                    Key::Named(Named::Space) if self.selected_post.is_some() => {
+                    Key::Named(Named::Space)
+                        if self.selected_post.is_some() && !self.loading_studio_post =>
+                    {
                         let p = self.selected_post.clone().unwrap();
                         self.update(Message::OpenPostInStudio(p))
                     }
@@ -1170,6 +1179,19 @@ impl Pr2App {
                 }
                 Task::none()
             }
+            Message::CleanUnusedDepthModels => {
+                let (deleted, freed) = clean_unused_models(&self.selected_depth_model);
+                self.depth_models = scan_models();
+                self.status_toast = if deleted == 0 {
+                    "No unused Depth Pro 2 weights found".to_string()
+                } else {
+                    format!(
+                        "Removed {deleted} unused weight file(s) — freed {}",
+                        format_bytes(freed)
+                    )
+                };
+                Task::none()
+            }
             Message::RefreshDepthModels => {
                 self.depth_models = scan_models();
                 Task::none()
@@ -1259,8 +1281,8 @@ impl Pr2App {
                 self.grid_zoom = z.clamp(3.0, 7.0);
                 Task::none()
             }
-            Message::ToggleGridAspect => {
-                self.grid_square = !self.grid_square;
+            Message::SetGridFill(fill) => {
+                self.grid_fill = fill;
                 Task::none()
             }
             Message::SetAspectFilter(aspect) => {
@@ -1539,27 +1561,38 @@ impl Pr2App {
                 self.fetch_board_task(host, 1, false)
             }
             Message::OpenPostInStudio(post) => {
+                if self.loading_studio_post {
+                    return Task::none();
+                }
                 let key = post.cache_key();
                 let title = format!("{} #{}", post.host.label(), post.id);
-                let cached = self.full_raw_bytes.get(&key).cloned();
-                let url = post.best_view_url().to_string();
+                let studio_url = post.best_studio_url().to_string();
+                let view_url = post.best_view_url().to_string();
+                let cached = (studio_url == view_url)
+                    .then(|| self.full_raw_bytes.get(&key).cloned())
+                    .flatten();
                 let host = post.host;
-                self.status_toast = format!("Preparing 3D relief for {title}...");
-                self.nav = NavPage::Studio;
-                self.selected_post = None;
+                self.loading_studio_post = true;
+                self.status_toast = format!("Downloading full resolution for {title}...");
                 let title_ret = title.clone();
                 Task::perform(
                     async move {
                         let bytes = match cached {
                             Some(b) => b,
-                            None => download_image_bytes(&url, host)
+                            None => download_image_bytes(&studio_url, host)
                                 .await
                                 .map_err(|e| format!("{e:#}"))?,
                         };
-                        let img = image::load_from_memory(&bytes)
-                            .map_err(|e| format!("Decode failed: {e}"))?
-                            .resize(1600, 1000, image::imageops::FilterType::Triangle)
-                            .to_rgba8();
+                        let mut decoded = image::load_from_memory(&bytes)
+                            .map_err(|e| format!("Decode failed: {e}"))?;
+                        if decoded.width() > 8192 || decoded.height() > 8192 {
+                            decoded = decoded.resize(
+                                8192,
+                                8192,
+                                image::imageops::FilterType::Lanczos3,
+                            );
+                        }
+                        let img = decoded.to_rgba8();
                         let (w, h) = img.dimensions();
                         let raw = img.into_raw();
                         Ok(SceneAsset {
@@ -1580,14 +1613,23 @@ impl Pr2App {
                 )
             }
             Message::StudioImageReady { title, result } => {
+                self.loading_studio_post = false;
                 match result {
                     Ok(scene) => {
+                        let (w, h) = scene
+                            .layers
+                            .first()
+                            .map(|l| (l.width, l.height))
+                            .unwrap_or((0, 0));
                         self.scene = Arc::new(scene);
                         self.scene_version += 1;
                         self.bg_paths = None;
                         self.fg_paths = None;
-                        self.status_toast =
-                            format!("Opened {title} — click Depth Pro 2 for real 3D depth");
+                        self.nav = NavPage::Studio;
+                        self.selected_post = None;
+                        self.status_toast = format!(
+                            "Opened {title} ({w}×{h}) — click Depth Pro 2 for real 3D depth"
+                        );
                     }
                     Err(e) => self.status_toast = format!("Failed to open in Studio: {e}"),
                 }
@@ -2382,9 +2424,10 @@ impl Pr2App {
                             text_input("Search tags (-exclude)...", &self.search_query)
                                 .on_input(Message::SetSearchQuery)
                                 .on_submit(Message::SearchSubmitted)
-                                .padding([5, 10])
+                                .padding([5, 12])
                                 .size(12)
-                                .width(Length::Fixed(200.0)),
+                                .width(Length::Fixed(200.0))
+                                .style(theme::glass_search_input),
                             button(text("History").size(11))
                                 .on_press(Message::ToggleSearchHistoryStrip)
                                 .padding([5, 9])
@@ -2408,24 +2451,7 @@ impl Pr2App {
                 Space::new().width(1).into()
             },
             Space::new().width(Length::Fill),
-            container(
-                row![
-                    button(text(if self.grid_square { "Crop" } else { "Masonry" }).size(11))
-                        .on_press(Message::ToggleGridAspect)
-                        .padding([5, 10])
-                        .style(theme::segment_button(!self.grid_square)),
-                    text("−").size(12).color(theme::TEXT_MUTED),
-                    slider(3.0..=7.0, 10.0 - self.grid_zoom, |v| Message::SetGridZoom(10.0 - v))
-                        .step(0.5_f32)
-                        .width(Length::Fixed(72.0))
-                        .style(theme::apple_slider),
-                    text("+").size(12).color(theme::TEXT_MUTED),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .padding([4, 12])
-            )
-            .style(theme::glass_capsule),
+            self.view_grid_controls(),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
@@ -2588,56 +2614,60 @@ impl Pr2App {
             .into()
     }
 
-    fn render_photo_rows<'a>(&'a self, posts: &'a [BooruPost], available_w: f32) -> Element<'a, Message> {
+    fn view_grid_controls(&self) -> Element<'_, Message> {
+        container(
+            row![
+                seg_pill("Fill", self.grid_fill, Message::SetGridFill(true)),
+                seg_pill("Fit", !self.grid_fill, Message::SetGridFill(false)),
+                Space::new().width(Length::Fixed(4.0)),
+                text("−").size(12).color(theme::TEXT_MUTED),
+                slider(3.0..=7.0, 10.0 - self.grid_zoom, |v| {
+                    Message::SetGridZoom(10.0 - v)
+                })
+                .step(0.5_f32)
+                .width(Length::Fixed(72.0))
+                .style(theme::apple_slider),
+                text("+").size(12).color(theme::TEXT_MUTED),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .padding([4, 10]),
+        )
+        .style(theme::glass_capsule)
+        .into()
+    }
+
+    fn render_photo_rows<'a>(&'a self, posts: &[BooruPost], available_w: f32) -> Element<'a, Message> {
         let gap = 8.0;
         let fav_keys: HashSet<String> = self.favorites.iter().map(|p| p.cache_key()).collect();
-        let mut out = column![].spacing(gap);
-
-        if self.grid_square {
-            let cols = self.grid_zoom.round().clamp(3.0, 7.0) as usize;
-            let tile_w = ((available_w - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0);
-            let tile_h = tile_w * 0.72;
-            for chunk in posts.chunks(cols) {
-                let mut r = row![].spacing(gap);
-                for post in chunk {
-                    r = r.push(self.photo_tile(post, tile_w, tile_h, ContentFit::Cover, fav_keys.contains(&post.cache_key())));
-                }
-                out = out.push(r);
-            }
+        let fit = if self.grid_fill {
+            ContentFit::Cover
         } else {
-            // True Justified Masonry layout (modern successor to PRPR's JustifiedWrapPanel).
-            let target_h = (available_w / self.grid_zoom.clamp(3.0, 7.0)) * 0.78;
-            let mut row_items: Vec<(&BooruPost, f32)> = Vec::new();
-            let mut aspect_sum = 0.0f32;
-            for post in posts {
-                let ar = (post.width as f32 / post.height.max(1) as f32).clamp(0.48, 2.5);
-                row_items.push((post, ar));
-                aspect_sum += ar;
-                let row_w = aspect_sum * target_h + gap * (row_items.len() as f32 - 1.0);
-                if row_w >= available_w {
-                    let exact_h = ((available_w - gap * (row_items.len() as f32 - 1.0)) / aspect_sum).clamp(110.0, 380.0);
-                    let mut r = row![].spacing(gap);
-                    for (p, a) in row_items.drain(..) {
-                        r = r.push(self.photo_tile(p, a * exact_h, exact_h, ContentFit::Cover, fav_keys.contains(&p.cache_key())));
-                    }
-                    out = out.push(r);
-                    aspect_sum = 0.0;
-                }
+            ContentFit::Contain
+        };
+        let cols = self.grid_zoom.round().clamp(3.0, 7.0) as usize;
+        let tile_w = ((available_w - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0);
+        let tile_h = tile_w;
+        let mut out = column![].spacing(gap);
+        for chunk in posts.chunks(cols) {
+            let mut r = row![].spacing(gap);
+            for post in chunk {
+                r = r.push(self.photo_tile(
+                    post,
+                    tile_w,
+                    tile_h,
+                    fit,
+                    fav_keys.contains(&post.cache_key()),
+                ));
             }
-            if !row_items.is_empty() {
-                let mut r = row![].spacing(gap);
-                for (p, a) in row_items {
-                    r = r.push(self.photo_tile(p, a * target_h, target_h, ContentFit::Cover, fav_keys.contains(&p.cache_key())));
-                }
-                out = out.push(r);
-            }
+            out = out.push(r);
         }
         out.into()
     }
 
     fn photo_tile<'a>(
         &'a self,
-        post: &'a BooruPost,
+        post: &BooruPost,
         w: f32,
         h: f32,
         fit: ContentFit,
@@ -2711,6 +2741,7 @@ impl Pr2App {
             )
             .style(theme::glass_capsule),
             Space::new().width(Length::Fill),
+            self.view_grid_controls(),
             container(
                 row![
                     button(text(if self.history_paused { "Resume Recording" } else { "Pause History" }).size(11))
@@ -2755,7 +2786,7 @@ impl Pr2App {
                 }
                 content = content
                     .push(text(label).size(13).color(theme::TEXT_SECONDARY))
-                    .push(self.render_photo_rows_owned(group, available_w));
+                    .push(self.render_photo_rows(&group, available_w));
             }
         }
 
@@ -2775,43 +2806,6 @@ impl Pr2App {
         .height(Length::Fill)
         .style(theme::grid_backdrop)
         .into()
-    }
-
-    fn render_photo_rows_owned(&self, posts: Vec<BooruPost>, available_w: f32) -> Element<'_, Message> {
-        let cols = self.grid_zoom.round().clamp(3.0, 7.0) as usize;
-        let gap = 8.0;
-        let tile_w = ((available_w - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0);
-        let tile_h = tile_w * 0.70;
-        let mut out = column![].spacing(gap);
-        for chunk in posts.chunks(cols) {
-            let mut r = row![].spacing(gap);
-            for post in chunk {
-                let key = post.cache_key();
-                let base: Element<'_, Message> = if let Some(handle) = self.thumbs.get(&key) {
-                    img(handle.clone())
-                        .width(Length::Fixed(tile_w))
-                        .height(Length::Fixed(tile_h))
-                        .content_fit(ContentFit::Cover)
-                        .into()
-                } else {
-                    container(text(format!("#{}", post.id)).size(11).color(theme::TEXT_MUTED))
-                        .width(Length::Fixed(tile_w))
-                        .height(Length::Fixed(tile_h))
-                        .align_x(Alignment::Center)
-                        .align_y(Alignment::Center)
-                        .style(theme::photo_card)
-                        .into()
-                };
-                r = r.push(
-                    button(base)
-                        .on_press(Message::OpenDetail(post.clone()))
-                        .padding(0)
-                        .style(theme::card_button),
-                );
-            }
-            out = out.push(r);
-        }
-        out.into()
     }
 
     fn view_wallpaper_history(&self) -> Element<'_, Message> {
@@ -2994,7 +2988,11 @@ impl Pr2App {
                     ))
                     .size(12)
                     .color(theme::TEXT_SECONDARY),
-                    if self.loading_full {
+                    if self.loading_studio_post {
+                        text("  Downloading Full Res...")
+                            .size(11)
+                            .color(theme::ACCENT_BLUE)
+                    } else if self.loading_full {
                         text("  Loading HD...").size(11).color(theme::ACCENT_BLUE)
                     } else {
                         text("").size(11)
@@ -3027,10 +3025,19 @@ impl Pr2App {
             )
             .padding(4)
             .style(theme::glass_capsule),
-            button(text("Open in 3D Studio").size(12))
-                .on_press(Message::OpenPostInStudio(post.clone()))
-                .padding([7, 14])
-                .style(theme::accent_button),
+            button(
+                text(if self.loading_studio_post {
+                    "Downloading Full Res…"
+                } else {
+                    "Open in 3D Studio"
+                })
+                .size(12),
+            )
+            .on_press_maybe(
+                (!self.loading_studio_post).then_some(Message::OpenPostInStudio(post.clone())),
+            )
+            .padding([7, 14])
+            .style(theme::accent_button),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
@@ -3107,52 +3114,6 @@ impl Pr2App {
             overlay = overlay.push(Space::new().height(Length::Fill));
         }
 
-        if !self.scene.has_real_depth() && !self.depth_pro2_running {
-            overlay = overlay.push(
-                container(
-                    container(
-                        row![
-                            text("2D Flat Image — No fake depth used.").size(12).color(Color::WHITE),
-                            button(text("Generate Depth Pro 2").size(11))
-                                .on_press(Message::GenerateDepthPro2)
-                                .padding([5, 11])
-                                .style(theme::accent_button),
-                        ]
-                        .spacing(10)
-                        .align_y(Alignment::Center)
-                        .padding([8, 14]),
-                    )
-                    .style(theme::glass_capsule),
-                )
-                .width(Length::Fill)
-                .align_x(Alignment::Center)
-                .padding(Padding::new(0.0).bottom(18)),
-            );
-        } else if self.params.camera_mode == CameraMode::Free3D && !self.depth_pro2_running {
-            overlay = overlay.push(
-                container(
-                    container(
-                        row![
-                            text("Free 3D · Drag: Orbit · Right/Shift+Drag: Pan · Scroll: Zoom · WASD/QE: Fly")
-                                .size(11)
-                                .color(theme::TEXT_SECONDARY),
-                            button(text("Reset Cam (R)").size(10))
-                                .on_press(Message::ResetFreeCamera)
-                                .padding([3, 9])
-                                .style(theme::segment_button(false)),
-                        ]
-                        .spacing(10)
-                        .align_y(Alignment::Center)
-                        .padding([6, 14]),
-                    )
-                    .style(theme::glass_capsule),
-                )
-                .width(Length::Fill)
-                .align_x(Alignment::Center)
-                .padding(Padding::new(0.0).bottom(16)),
-            );
-        }
-
         stack![canvas, overlay]
             .width(Length::Fill)
             .height(Length::Fill)
@@ -3167,6 +3128,42 @@ impl Pr2App {
             Some((py, _)) => format!("Ready · {}", py.display()),
             None => "Missing .venv or scripts/depth_pro2_export.py".to_string(),
         };
+
+        let unused_models: Vec<&ModelPresetInfo> = self
+            .depth_models
+            .iter()
+            .filter(|m| !m.is_shared && m.id != self.selected_depth_model && m.installed_path.is_some())
+            .collect();
+        let unused_bytes: u64 = unused_models.iter().map(|m| m.installed_bytes).sum();
+
+        let mut toolbar_actions = row![].spacing(3);
+        if !unused_models.is_empty() {
+            toolbar_actions = toolbar_actions.push(
+                button(
+                    text(format!(
+                        "Clean Unused Weights ({})",
+                        format_bytes(unused_bytes)
+                    ))
+                    .size(11),
+                )
+                .on_press(Message::CleanUnusedDepthModels)
+                .padding([5, 11])
+                .style(theme::segment_button(false)),
+            );
+        }
+        toolbar_actions = toolbar_actions
+            .push(
+                button(text("Refresh").size(11))
+                    .on_press(Message::RefreshDepthModels)
+                    .padding([5, 11])
+                    .style(theme::segment_button(false)),
+            )
+            .push(
+                button(text("Open Cache Folder").size(11))
+                    .on_press(Message::OpenDepthCacheFolder)
+                    .padding([5, 11])
+                    .style(theme::segment_button(false)),
+            );
 
         let toolbar = row![
             Space::new().width(Length::Fixed(left_pad)),
@@ -3184,32 +3181,15 @@ impl Pr2App {
             )
             .style(theme::glass_capsule),
             Space::new().width(Length::Fill),
-            container(
-                row![
-                    button(text("Refresh").size(11))
-                        .on_press(Message::RefreshDepthModels)
-                        .padding([5, 11])
-                        .style(theme::segment_button(false)),
-                    button(text("Open Cache Folder").size(11))
-                        .on_press(Message::OpenDepthCacheFolder)
-                        .padding([5, 11])
-                        .style(theme::segment_button(false)),
-                ]
-                .spacing(3)
-            )
-            .padding(4)
-            .style(theme::glass_capsule),
+            container(toolbar_actions)
+                .padding(4)
+                .style(theme::glass_capsule),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
         .padding(Padding::from([12, 14]));
 
-        let mut models_col = column![
-            text("MODEL WEIGHTS").size(10).color(theme::TEXT_MUTED),
-        ]
-        .spacing(8);
-
-        for m in &self.depth_models {
+        let render_model_row = |m: &ModelPresetInfo| -> Element<'_, Message> {
             let is_installed = m.installed_path.is_some();
             let is_active = self.selected_depth_model == m.id;
             let is_downloading = self.downloading_model.as_deref() == Some(m.id);
@@ -3251,44 +3231,65 @@ impl Pr2App {
             }
 
             let size_label = if is_installed {
-                format_bytes(m.installed_bytes)
+                format!("{} · {}", format_bytes(m.installed_bytes), m.min_vram_hint)
             } else {
-                format!("{} (not downloaded)", m.approx_size)
+                format!("{} · {} (not downloaded)", m.approx_size, m.min_vram_hint)
             };
+            let is_recommended = m.id == self.hw_profile.recommended_model;
 
-            models_col = models_col.push(
-                container(
-                    row![
-                        container(Space::new().width(8).height(8)).style(move |_| {
-                            container::Style {
-                                background: Some(iced::Background::Color(dot_col)),
-                                border: iced::Border {
-                                    radius: 999.0.into(),
-                                    ..Default::default()
-                                },
+            container(
+                row![
+                    container(Space::new().width(8).height(8)).style(move |_| {
+                        container::Style {
+                            background: Some(iced::Background::Color(dot_col)),
+                            border: iced::Border {
+                                radius: 999.0.into(),
                                 ..Default::default()
-                            }
-                        }),
-                        column![
-                            row![
-                                text(m.label).size(13).color(Color::WHITE),
-                                text(size_label).size(11).color(theme::TEXT_SECONDARY),
-                            ]
-                            .spacing(10)
-                            .align_y(Alignment::Center),
-                            text(m.desc).size(11).color(theme::TEXT_MUTED),
+                            },
+                            ..Default::default()
+                        }
+                    }),
+                    column![
+                        row![
+                            text(m.label).size(13).color(Color::WHITE),
+                            if is_recommended {
+                                Element::from(
+                                    container(text("Recommended").size(10).color(Color::WHITE))
+                                        .padding([2, 8])
+                                        .style(theme::glass_capsule),
+                                )
+                            } else {
+                                Space::new().width(0).into()
+                            },
+                            text(size_label).size(11).color(theme::TEXT_SECONDARY),
                         ]
-                        .spacing(2)
-                        .width(Length::Fill),
-                        actions,
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                        text(m.desc).size(11).color(theme::TEXT_MUTED),
                     ]
-                    .spacing(12)
-                    .align_y(Alignment::Center)
-                    .padding(12),
-                )
-                .width(Length::Fill)
-                .style(theme::inset_card),
-            );
+                    .spacing(2)
+                    .width(Length::Fill),
+                    actions,
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .padding(12),
+            )
+            .width(Length::Fill)
+            .style(theme::inset_card)
+            .into()
+        };
+
+        let mut models_col = column![
+            text("MODEL WEIGHTS").size(10).color(theme::TEXT_MUTED),
+            text("Auto-selects the largest preset that fits your GPU VRAM / unified memory. Only the active preset (+ shared FOV estimator) is downloaded automatically; you can switch presets below anytime.")
+                .size(11)
+                .color(theme::TEXT_SECONDARY),
+        ]
+        .spacing(8);
+
+        for m in &self.depth_models {
+            models_col = models_col.push(render_model_row(m));
         }
 
         let mut body = column![
@@ -3296,6 +3297,8 @@ impl Pr2App {
                 column![
                     text("ENVIRONMENT").size(10).color(theme::TEXT_MUTED),
                     info_kv("Python Runner", runner_status),
+                    info_kv("Hardware", self.hw_profile.label.clone()),
+                    info_kv("Auto-Recommended", self.hw_profile.recommended_model.to_string()),
                     info_kv("Active Preset", self.selected_depth_model.clone()),
                     info_kv("Cache Directory", cache_dir.to_string_lossy().into_owned()),
                     info_kv("Total Cached Size", total_sz),

@@ -238,6 +238,19 @@ impl BooruPost {
             self.best_view_url()
         }
     }
+
+    /// Best full-resolution URL for 3D Studio (prefers full-res JPEG over raw PNG/BMP).
+    pub fn best_studio_url(&self) -> &str {
+        if !self.jpeg_url.is_empty() {
+            &self.jpeg_url
+        } else if !self.file_url.is_empty() {
+            &self.file_url
+        } else if !self.sample_url.is_empty() {
+            &self.sample_url
+        } else {
+            &self.preview_url
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -328,8 +341,8 @@ impl From<DanbooruRawPost> for BooruPost {
             height: raw.image_height,
             source: raw.source,
             preview_url,
-            sample_url: sample_url.clone(),
-            jpeg_url: sample_url,
+            sample_url,
+            jpeg_url: String::new(),
             file_url,
             host: BooruHost::Danbooru,
         }
@@ -478,7 +491,7 @@ pub fn shared_http_client() -> reqwest::Client {
             reqwest::Client::builder()
                 // Honest non-browser User-Agent avoids Cloudflare 403 challenges on Danbooru.
                 .user_agent("pr2-desktop/0.1")
-                .timeout(Duration::from_secs(18))
+                .timeout(Duration::from_secs(60))
                 .build()
                 .expect("Failed to build reqwest client")
         })
@@ -762,5 +775,21 @@ mod tests {
         assert_eq!(post.best_thumb_url(), "https://cdn.donmai.us/360.jpg");
         assert_eq!(post.best_view_url(), "https://cdn.donmai.us/sample.jpg");
         assert_eq!(post.file_url, "https://cdn.donmai.us/orig.png");
+        assert_eq!(post.best_studio_url(), "https://cdn.donmai.us/orig.png");
+    }
+
+    #[test]
+    fn best_studio_url_prefers_full_res_jpeg_on_moebooru() {
+        let mut post = sample_post();
+        post.sample_url = "https://example.com/sample.jpg".into();
+        post.jpeg_url = "https://example.com/full.jpg".into();
+        post.file_url = "https://example.com/raw.png".into();
+        assert_eq!(post.best_studio_url(), "https://example.com/full.jpg");
+
+        post.jpeg_url.clear();
+        assert_eq!(post.best_studio_url(), "https://example.com/raw.png");
+
+        post.file_url.clear();
+        assert_eq!(post.best_studio_url(), "https://example.com/sample.jpg");
     }
 }
