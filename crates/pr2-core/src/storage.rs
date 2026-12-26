@@ -1,4 +1,5 @@
-use crate::booru::{BooruHost, BooruPost, PostFilter};
+use crate::sources::post::{ImagePost, PostFilter};
+use crate::sources::ImageSource;
 use crate::scene::RenderParams;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, params};
@@ -103,14 +104,14 @@ impl ThumbDiskCache {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowseHistoryItem {
-    pub post: BooruPost,
+    pub post: ImagePost,
     pub viewed_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHistoryItem {
     pub id: i64,
-    pub host: BooruHost,
+    pub host: ImageSource,
     pub query: String,
     pub searched_at: i64,
 }
@@ -132,7 +133,7 @@ pub struct WallpaperHistoryItem {
 pub struct SmartAlbum {
     pub id: i64,
     pub name: String,
-    pub host: BooruHost,
+    pub host: ImageSource,
     pub query: String,
     pub filter: PostFilter,
 }
@@ -237,7 +238,7 @@ impl AppStorage {
 
     // --- Favorites ---
 
-    pub fn list_favorites(&self) -> Vec<BooruPost> {
+    pub fn list_favorites(&self) -> Vec<ImagePost> {
         let Ok(mut stmt) = self
             .conn
             .prepare("SELECT post_json FROM favorites ORDER BY saved_at DESC")
@@ -249,11 +250,11 @@ impl AppStorage {
             .into_iter()
             .flatten()
             .flatten()
-            .filter_map(|j| serde_json::from_str::<BooruPost>(&j).ok())
+            .filter_map(|j| serde_json::from_str::<ImagePost>(&j).ok())
             .collect()
     }
 
-    pub fn toggle_favorite(&self, post: &BooruPost) -> bool {
+    pub fn toggle_favorite(&self, post: &ImagePost) -> bool {
         let key = post.cache_key();
         let exists: bool = self
             .conn
@@ -282,7 +283,7 @@ impl AppStorage {
 
     // --- Browse History ---
 
-    pub fn record_browse(&self, post: &BooruPost) {
+    pub fn record_browse(&self, post: &ImagePost) {
         if let Ok(json) = serde_json::to_string(post) {
             let _ = self.conn.execute(
                 "INSERT OR REPLACE INTO browse_history(cache_key, host, post_id, post_json, viewed_at)
@@ -313,7 +314,7 @@ impl AppStorage {
         .flatten()
         .flatten()
         .filter_map(|(json, viewed_at)| {
-            serde_json::from_str::<BooruPost>(&json)
+            serde_json::from_str::<ImagePost>(&json)
                 .ok()
                 .map(|post| BrowseHistoryItem { post, viewed_at })
         })
@@ -326,7 +327,7 @@ impl AppStorage {
 
     // --- Search History ---
 
-    pub fn record_search(&self, host: BooruHost, query: &str) {
+    pub fn record_search(&self, host: ImageSource, query: &str) {
         let q = query.trim();
         if q.is_empty() {
             return;
@@ -349,7 +350,7 @@ impl AppStorage {
             let host_slug: String = row.get(1)?;
             Ok(SearchHistoryItem {
                 id: row.get(0)?,
-                host: BooruHost::from_slug(&host_slug),
+                host: ImageSource::from_slug(&host_slug),
                 query: row.get(2)?,
                 searched_at: row.get(3)?,
             })
@@ -447,7 +448,7 @@ impl AppStorage {
             Ok(SmartAlbum {
                 id: row.get(0)?,
                 name: row.get(1)?,
-                host: BooruHost::from_slug(&host_slug),
+                host: ImageSource::from_slug(&host_slug),
                 query: row.get(3)?,
                 filter: serde_json::from_str::<PostFilter>(&filter_json).unwrap_or_default(),
             })
@@ -462,7 +463,7 @@ impl AppStorage {
     pub fn create_smart_album(
         &self,
         name: &str,
-        host: BooruHost,
+        host: ImageSource,
         query: &str,
         filter: &PostFilter,
     ) -> Result<i64> {
@@ -483,7 +484,7 @@ impl AppStorage {
 
     // --- Tag Autocomplete Cache ---
 
-    pub fn tag_count(&self, host: BooruHost) -> usize {
+    pub fn tag_count(&self, host: ImageSource) -> usize {
         self.conn
             .query_row(
                 "SELECT COUNT(*) FROM tag_cache WHERE host = ?1",
@@ -493,7 +494,7 @@ impl AppStorage {
             .unwrap_or(0) as usize
     }
 
-    pub fn replace_tags(&mut self, host: BooruHost, tags: &[(String, u8)]) -> Result<()> {
+    pub fn replace_tags(&mut self, host: ImageSource, tags: &[(String, u8)]) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM tag_cache WHERE host = ?1", params![host.slug()])?;
         {
@@ -511,7 +512,7 @@ impl AppStorage {
     /// Boundary-aware autocomplete (exact prefix -> `_prefix` word boundary -> substring).
     pub fn autocomplete_tags(
         &self,
-        host: BooruHost,
+        host: ImageSource,
         prefix: &str,
         limit: usize,
     ) -> Vec<TagSuggestion> {
@@ -557,9 +558,10 @@ impl AppStorage {
 mod tests {
     use super::*;
 
-    fn test_post(id: u64, host: BooruHost) -> BooruPost {
-        BooruPost {
+    fn test_post(id: u64, host: ImageSource) -> ImagePost {
+        ImagePost {
             id,
+            title: String::new(),
             tags: "sunset landscape".into(),
             rating: "s".into(),
             score: 10,
@@ -581,8 +583,8 @@ mod tests {
     #[test]
     fn favorites_and_history_roundtrip() {
         let db = AppStorage::open_in_memory().unwrap();
-        let p1 = test_post(101, BooruHost::Yandere);
-        let p2 = test_post(202, BooruHost::Danbooru);
+        let p1 = test_post(101, ImageSource::Yandere);
+        let p2 = test_post(202, ImageSource::Danbooru);
 
         assert!(db.toggle_favorite(&p1));
         assert_eq!(db.list_favorites().len(), 1);
@@ -596,7 +598,7 @@ mod tests {
         assert_eq!(bh.len(), 2);
         assert_eq!(bh[0].post.id, 101);
 
-        db.record_search(BooruHost::Yandere, "sakura sunset");
+        db.record_search(ImageSource::Yandere, "sakura sunset");
         assert_eq!(db.list_search_history(10).len(), 1);
     }
 
@@ -620,7 +622,7 @@ mod tests {
         assert_eq!(db.list_wallpaper_history(10).len(), 1);
 
         let aid = db
-            .create_smart_album("Sunset 4K", BooruHost::Konachan, "sunset", &PostFilter::default())
+            .create_smart_album("Sunset 4K", ImageSource::Konachan, "sunset", &PostFilter::default())
             .unwrap();
         assert!(aid > 0);
         assert_eq!(db.list_smart_albums().len(), 1);
@@ -628,7 +630,7 @@ mod tests {
         assert!(db.list_smart_albums().is_empty());
 
         db.replace_tags(
-            BooruHost::Yandere,
+            ImageSource::Yandere,
             &[
                 ("sunset".into(), 0),
                 ("golden_sunset".into(), 0),
@@ -636,7 +638,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let matches = db.autocomplete_tags(BooruHost::Yandere, "sun", 5);
+        let matches = db.autocomplete_tags(ImageSource::Yandere, "sun", 5);
         assert_eq!(matches[0].name, "sunset");
         assert_eq!(matches[1].name, "golden_sunset");
     }

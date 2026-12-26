@@ -12,9 +12,9 @@ use iced::widget::{
     stack, text, text_input, tooltip,
 };
 use iced::{Alignment, Color, ContentFit, Element, Length, Padding, Subscription, Task, Theme};
-use pr2_core::booru::{
-    AspectFilter, BooruHost, BooruPost, MinResolution, PostFilter, SortOrder,
-    download_image_bytes, fetch_danbooru_autocomplete, fetch_moebooru_tag_summary, fetch_posts,
+use pr2_core::sources::{
+    AspectFilter, ImagePost, ImageSource, MinResolution, PostFilter, SortOrder, TagSuggestionMode,
+    autocomplete_suggestions, download_image_bytes, fetch_posts, fetch_source_tags,
 };
 use pr2_core::{
     AppStorage, BrowseHistoryItem, CameraMode, DaemonCommand, DaemonStatus, DepthEncoding,
@@ -38,7 +38,7 @@ enum NavPage {
     Favorites,
     BrowseHistory,
     WallpaperHistory,
-    Board(BooruHost),
+    Board(ImageSource),
     Settings,
 }
 
@@ -119,7 +119,8 @@ enum Message {
     // Booru Grid & Filter Controls
     SetSearchQuery(String),
     ApplyTagSuggestion(String),
-    ApplySearchHistory(BooruHost, String),
+    ApplySearchHistory(ImageSource, String),
+    SetSourceQueryPreset(String),
     DeleteSearchHistory(i64),
     ClearSearchHistory,
     SearchSubmitted,
@@ -135,20 +136,20 @@ enum Message {
     OpenSmartAlbum(SmartAlbum),
     DeleteSmartAlbum(i64),
     PostsLoaded {
-        host: BooruHost,
+        host: ImageSource,
         page: u32,
         append: bool,
-        result: Result<Vec<BooruPost>, String>,
+        result: Result<Vec<ImagePost>, String>,
     },
     ThumbLoaded {
         key: String,
         bytes: Option<Vec<u8>>,
     },
     TagSummaryLoaded {
-        host: BooruHost,
+        host: ImageSource,
         tags: Vec<(String, u8)>,
     },
-    DanbooruSuggestLoaded(Vec<(String, u8)>),
+    SourceSuggestLoaded(Vec<(String, u8)>),
 
     // Browse History
     TogglePauseHistory,
@@ -161,19 +162,19 @@ enum Message {
     ClearWallpaperHistory,
 
     // Detail Lightbox Controls
-    OpenDetail(BooruPost),
+    OpenDetail(ImagePost),
     CloseDetail,
     StepDetail(i32),
     FullImageLoaded {
         key: String,
         bytes: Option<Vec<u8>>,
     },
-    ToggleFavorite(BooruPost),
-    SaveOriginal(BooruPost),
+    ToggleFavorite(ImagePost),
+    SaveOriginal(ImagePost),
     SaveOriginalDone(Result<String, String>),
     SearchByTag(String),
     SelectStudioVariant(String),
-    OpenPostInStudio(BooruPost),
+    OpenPostInStudio(ImagePost),
     StudioImageReady {
         title: String,
         result: Result<SceneAsset, String>,
@@ -235,11 +236,11 @@ struct Pr2App {
     // Booru Browser & Photos Grid
     search_query: String,
     filter: PostFilter,
-    posts: Vec<BooruPost>,
-    current_host: BooruHost,
+    posts: Vec<ImagePost>,
+    current_host: ImageSource,
     current_page: u32,
     loading_posts: bool,
-    booru_error: Option<String>,
+    source_error: Option<String>,
     grid_zoom: f32,  // 3.0..=7.0 columns
     grid_fill: bool, // Fill (Cover) vs Fit (Contain original aspect ratio)
     thumbs: HashMap<String, img::Handle>,
@@ -248,7 +249,7 @@ struct Pr2App {
     tag_sync_started: HashSet<String>,
 
     // Persisted Local Collections
-    favorites: Vec<BooruPost>,
+    favorites: Vec<ImagePost>,
     browse_history: Vec<BrowseHistoryItem>,
     search_history: Vec<SearchHistoryItem>,
     wallpaper_history: Vec<WallpaperHistoryItem>,
@@ -256,7 +257,7 @@ struct Pr2App {
     wp_thumbs: HashMap<i64, img::Handle>,
 
     // Lightbox Detail
-    selected_post: Option<BooruPost>,
+    selected_post: Option<ImagePost>,
     full_images: HashMap<String, img::Handle>,
     full_raw_bytes: HashMap<String, Vec<u8>>,
     loading_full: bool,
@@ -483,10 +484,10 @@ impl Pr2App {
                 search_query: String::new(),
                 filter: PostFilter::default(),
                 posts: Vec::new(),
-                current_host: BooruHost::Yandere,
+                current_host: ImageSource::Yandere,
                 current_page: 1,
                 loading_posts: false,
-                booru_error: None,
+                source_error: None,
                 grid_zoom: 4.5,
                 grid_fill: true,
                 thumbs: HashMap::new(),
@@ -526,8 +527,8 @@ impl Pr2App {
         self.smart_albums = self.storage.list_smart_albums();
     }
 
-    fn maybe_sync_tags(&mut self, host: BooruHost) -> Task<Message> {
-        if matches!(host, BooruHost::Danbooru) {
+    fn maybe_sync_tags(&mut self, host: ImageSource) -> Task<Message> {
+        if !host.capabilities().tag_sync {
             return Task::none();
         }
         let slug = host.slug().to_string();
@@ -537,7 +538,7 @@ impl Pr2App {
         self.tag_sync_started.insert(slug);
         Task::perform(
             async move {
-                fetch_moebooru_tag_summary(host)
+                fetch_source_tags(host)
                     .await
                     .unwrap_or_default()
             },
@@ -545,9 +546,20 @@ impl Pr2App {
         )
     }
 
-    fn fetch_board_task(&mut self, host: BooruHost, page: u32, append: bool) -> Task<Message> {
+    fn fetch_source_task(&mut self, host: ImageSource, page: u32, append: bool) -> Task<Message> {
+        let previous_host = self.current_host;
+        let host_changed = previous_host != host;
+        if host_changed {
+            let prev_caps = previous_host.capabilities();
+            let new_caps = host.capabilities();
+            if !new_caps.supports_search && !new_caps.query_presets.is_empty() {
+                self.search_query.clear();
+            } else if !prev_caps.supports_search && new_caps.supports_search {
+                self.search_query.clear();
+            }
+        }
         self.loading_posts = true;
-        self.booru_error = None;
+        self.source_error = None;
         self.current_host = host;
         self.current_page = page;
         let query = self.search_query.clone();
@@ -569,7 +581,7 @@ impl Pr2App {
         Task::batch([fetch_task, sync_task])
     }
 
-    fn spawn_thumb_tasks(&mut self, posts: &[BooruPost]) -> Task<Message> {
+    fn spawn_thumb_tasks(&mut self, posts: &[ImagePost]) -> Task<Message> {
         let mut tasks = Vec::new();
         for post in posts {
             let key = post.cache_key();
@@ -661,7 +673,7 @@ impl Pr2App {
                     }
                     NavPage::BrowseHistory => {
                         self.browse_history = self.storage.list_browse_history(120);
-                        let posts: Vec<BooruPost> =
+                        let posts: Vec<ImagePost> =
                             self.browse_history.iter().map(|i| i.post.clone()).collect();
                         self.spawn_thumb_tasks(&posts)
                     }
@@ -673,7 +685,7 @@ impl Pr2App {
                     NavPage::Board(host) => {
                         if self.current_host != host || self.posts.is_empty() {
                             self.posts.clear();
-                            self.fetch_board_task(host, 1, false)
+                            self.fetch_source_task(host, 1, false)
                         } else {
                             self.maybe_sync_tags(host)
                         }
@@ -1292,6 +1304,9 @@ impl Pr2App {
 
             // --- Search, Autocomplete, Filters & Smart Albums ---
             Message::SetSearchQuery(q) => {
+                if !self.current_host.capabilities().supports_search {
+                    return Task::none();
+                }
                 self.search_query = q.clone();
                 let last_word = q.split_whitespace().last().unwrap_or("").to_string();
                 let clean = last_word.strip_prefix('-').unwrap_or(&last_word).to_string();
@@ -1299,20 +1314,24 @@ impl Pr2App {
                     self.tag_suggestions.clear();
                     return Task::none();
                 }
-                if self.current_host == BooruHost::Danbooru {
-                    return Task::perform(
-                        async move {
-                            fetch_danbooru_autocomplete(&clean)
-                                .await
-                                .unwrap_or_default()
-                        },
-                        Message::DanbooruSuggestLoaded,
-                    );
-                } else {
-                    self.tag_suggestions =
-                        self.storage.autocomplete_tags(self.current_host, &clean, 8);
+                match self.current_host.capabilities().tag_suggestions {
+                    TagSuggestionMode::Remote => {
+                        let source = self.current_host;
+                        Task::perform(
+                            async move { autocomplete_suggestions(source, &clean).await },
+                            Message::SourceSuggestLoaded,
+                        )
+                    }
+                    TagSuggestionMode::Cached => {
+                        self.tag_suggestions =
+                            self.storage.autocomplete_tags(self.current_host, &clean, 8);
+                        Task::none()
+                    }
+                    TagSuggestionMode::None => {
+                        self.tag_suggestions.clear();
+                        Task::none()
+                    }
                 }
-                Task::none()
             }
             Message::ApplyTagSuggestion(tag) => {
                 let mut parts: Vec<String> = self
@@ -1331,13 +1350,24 @@ impl Pr2App {
                 Task::none()
             }
             Message::ApplySearchHistory(host, query) => {
+                if !host.capabilities().supports_search {
+                    return Task::none();
+                }
                 self.current_host = host;
                 self.nav = NavPage::Board(host);
                 self.search_query = query;
                 self.show_search_history = false;
                 self.tag_suggestions.clear();
                 self.posts.clear();
-                self.fetch_board_task(host, 1, false)
+                self.fetch_source_task(host, 1, false)
+            }
+            Message::SetSourceQueryPreset(query) => {
+                self.search_query = query;
+                self.tag_suggestions.clear();
+                self.show_search_history = false;
+                self.posts.clear();
+                let host = self.current_host;
+                self.fetch_source_task(host, 1, false)
             }
             Message::DeleteSearchHistory(id) => {
                 self.storage.delete_search_history(id);
@@ -1354,17 +1384,20 @@ impl Pr2App {
                     NavPage::Board(h) => h,
                     _ => self.current_host,
                 };
+                if !host.capabilities().supports_search {
+                    return Task::none();
+                }
                 self.storage.record_search(host, &self.search_query);
                 self.search_history = self.storage.list_search_history(24);
                 self.tag_suggestions.clear();
                 self.show_search_history = false;
                 self.posts.clear();
-                self.fetch_board_task(host, 1, false)
+                self.fetch_source_task(host, 1, false)
             }
             Message::LoadMore => {
                 let host = self.current_host;
                 let next_page = self.current_page + 1;
-                self.fetch_board_task(host, next_page, true)
+                self.fetch_source_task(host, next_page, true)
             }
             Message::SetGridZoom(z) => {
                 self.grid_zoom = z.clamp(3.0, 7.0);
@@ -1427,7 +1460,7 @@ impl Pr2App {
                 self.search_query = album.query;
                 self.filter = album.filter;
                 self.posts.clear();
-                self.fetch_board_task(album.host, 1, false)
+                self.fetch_source_task(album.host, 1, false)
             }
             Message::DeleteSmartAlbum(id) => {
                 self.storage.delete_smart_album(id);
@@ -1456,7 +1489,7 @@ impl Pr2App {
                         thumb_task
                     }
                     Err(e) => {
-                        self.booru_error = Some(e);
+                        self.source_error = Some(e);
                         Task::none()
                     }
                 }
@@ -1474,7 +1507,7 @@ impl Pr2App {
                 }
                 Task::none()
             }
-            Message::DanbooruSuggestLoaded(items) => {
+            Message::SourceSuggestLoaded(items) => {
                 self.tag_suggestions = items
                     .into_iter()
                     .map(|(name, tag_type)| TagSuggestion { name, tag_type })
@@ -1652,7 +1685,7 @@ impl Pr2App {
                 self.search_history = self.storage.list_search_history(24);
                 self.nav = NavPage::Board(host);
                 self.posts.clear();
-                self.fetch_board_task(host, 1, false)
+                self.fetch_source_task(host, 1, false)
             }
             Message::SelectStudioVariant(url) => {
                 self.selected_studio_url = Some(url);
@@ -1663,7 +1696,11 @@ impl Pr2App {
                     return Task::none();
                 }
                 let key = post.cache_key();
-                let title = format!("{} #{}", post.host.label(), post.id);
+                let title = if post.title.trim().is_empty() {
+                    format!("{} #{}", post.host.label(), post.id)
+                } else {
+                    format!("{} · {}", post.host.label(), post.title)
+                };
                 let studio_url = self
                     .selected_studio_url
                     .clone()
@@ -1747,13 +1784,13 @@ impl Pr2App {
         if matches!(self.nav, NavPage::Board(_)) {
             let host = self.current_host;
             self.posts.clear();
-            self.fetch_board_task(host, 1, false)
+            self.fetch_source_task(host, 1, false)
         } else {
             Task::none()
         }
     }
 
-    fn active_detail_list(&self) -> Vec<BooruPost> {
+    fn active_detail_list(&self) -> Vec<ImagePost> {
         match self.nav {
             NavPage::Favorites => self.favorites.clone(),
             NavPage::BrowseHistory => self.browse_history.iter().map(|i| i.post.clone()).collect(),
@@ -1980,25 +2017,16 @@ impl Pr2App {
 
         nav_col = nav_col
             .push(Space::new().height(10))
-            .push(text("DISCOVER").size(10).color(theme::TEXT_MUTED))
-            .push(sidebar_row(
-                "Yande.re",
+            .push(text("DISCOVER").size(10).color(theme::TEXT_MUTED));
+        for source in ImageSource::ALL {
+            nav_col = nav_col.push(sidebar_row(
+                source.label(),
                 None,
-                self.nav == NavPage::Board(BooruHost::Yandere),
-                NavPage::Board(BooruHost::Yandere),
-            ))
-            .push(sidebar_row(
-                "Konachan",
-                None,
-                self.nav == NavPage::Board(BooruHost::Konachan),
-                NavPage::Board(BooruHost::Konachan),
-            ))
-            .push(sidebar_row(
-                "Danbooru",
-                None,
-                self.nav == NavPage::Board(BooruHost::Danbooru),
-                NavPage::Board(BooruHost::Danbooru),
-            ))
+                self.nav == NavPage::Board(source),
+                NavPage::Board(source),
+            ));
+        }
+        nav_col = nav_col
             .push(Space::new().height(10))
             .push(text("SYSTEM").size(10).color(theme::TEXT_MUTED))
             .push(sidebar_row(
@@ -2590,7 +2618,8 @@ impl Pr2App {
         } else {
             self.current_host.label()
         };
-        let active_filters = self.filter.active_count();
+        let caps = self.current_host.capabilities();
+        let active_filters = self.filter.active_count_for(Some(&caps));
         let filters_label = if active_filters > 0 {
             format!("Filters ({active_filters})")
         } else {
@@ -2617,34 +2646,42 @@ impl Pr2App {
             .style(theme::glass_capsule),
             Space::new().width(Length::Fill),
             if !is_favorites {
+                let mut search_row = row![].spacing(4).align_y(Alignment::Center);
+                if caps.supports_search {
+                    search_row = search_row.push(
+                        text_input(caps.search_placeholder, &self.search_query)
+                            .on_input(Message::SetSearchQuery)
+                            .on_submit(Message::SearchSubmitted)
+                            .padding([5, 12])
+                            .size(12)
+                            .width(Length::Fixed(200.0))
+                            .style(theme::glass_search_input),
+                    );
+                    search_row = search_row.push(
+                        button(text("History").size(11))
+                            .on_press(Message::ToggleSearchHistoryStrip)
+                            .padding([5, 9])
+                            .style(theme::segment_button(self.show_search_history)),
+                    );
+                }
+                search_row = search_row.push(
+                    button(text(filters_label).size(11))
+                        .on_press(Message::ToggleFilters)
+                        .padding([5, 10])
+                        .style(theme::segment_button(self.filters_open || active_filters > 0)),
+                );
+                if caps.supports_search {
+                    search_row = search_row.push(
+                        button(text(if self.loading_posts { "…" } else { "Go" }).size(11))
+                            .on_press(Message::SearchSubmitted)
+                            .padding([5, 12])
+                            .style(theme::accent_button),
+                    );
+                }
                 Element::from(
-                    container(
-                        row![
-                            text_input("Search tags (-exclude)...", &self.search_query)
-                                .on_input(Message::SetSearchQuery)
-                                .on_submit(Message::SearchSubmitted)
-                                .padding([5, 12])
-                                .size(12)
-                                .width(Length::Fixed(200.0))
-                                .style(theme::glass_search_input),
-                            button(text("History").size(11))
-                                .on_press(Message::ToggleSearchHistoryStrip)
-                                .padding([5, 9])
-                                .style(theme::segment_button(self.show_search_history)),
-                            button(text(filters_label).size(11))
-                                .on_press(Message::ToggleFilters)
-                                .padding([5, 10])
-                                .style(theme::segment_button(self.filters_open || active_filters > 0)),
-                            button(text(if self.loading_posts { "…" } else { "Go" }).size(11))
-                                .on_press(Message::SearchSubmitted)
-                                .padding([5, 12])
-                                .style(theme::accent_button),
-                        ]
-                        .spacing(4)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding(4)
-                    .style(theme::glass_capsule),
+                    container(search_row)
+                        .padding(4)
+                        .style(theme::glass_capsule),
                 )
             } else {
                 Space::new().width(1).into()
@@ -2658,8 +2695,38 @@ impl Pr2App {
 
         let mut root = column![toolbar].spacing(6);
 
+        // Optional source query presets (e.g. Bing country editions)
+        if !is_favorites && !caps.query_presets.is_empty() {
+            let current_query = self.search_query.trim();
+            let mut prow = row![
+                text(format!("{}:", caps.query_presets_label))
+                    .size(10)
+                    .color(theme::TEXT_MUTED),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            for choice in caps.query_presets {
+                let selected = current_query == choice.query
+                    || (current_query.is_empty() && choice.query == "edition:us");
+                prow = prow.push(
+                    button(text(choice.label).size(11))
+                        .on_press(Message::SetSourceQueryPreset(choice.query.to_string()))
+                        .padding([3, 9])
+                        .style(theme::segment_button(selected)),
+                );
+            }
+            root = root.push(
+                container(
+                    scrollable(prow).direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::hidden(),
+                    )),
+                )
+                .padding(Padding::new(0.0).left(left_pad).right(14)),
+            );
+        }
+
         // Optional autocomplete suggestions strip
-        if !is_favorites && !self.tag_suggestions.is_empty() {
+        if !is_favorites && caps.supports_search && !self.tag_suggestions.is_empty() {
             let mut srow = row![text("Tags:").size(10).color(theme::TEXT_MUTED)].spacing(6).align_y(Alignment::Center);
             for s in &self.tag_suggestions {
                 srow = srow.push(
@@ -2676,13 +2743,18 @@ impl Pr2App {
         }
 
         // Optional recent search history strip
-        if !is_favorites && self.show_search_history {
+        if !is_favorites && caps.supports_search && self.show_search_history {
             let mut hrow = row![
                 text("Recent:").size(10).color(theme::TEXT_MUTED),
             ]
             .spacing(6)
             .align_y(Alignment::Center);
-            for item in self.search_history.iter().take(10) {
+            for item in self
+                .search_history
+                .iter()
+                .filter(|item| item.host.capabilities().supports_search)
+                .take(10)
+            {
                 hrow = hrow.push(
                     row![
                         button(text(format!("{} · {}", item.host.label(), item.query)).size(11))
@@ -2719,27 +2791,50 @@ impl Pr2App {
             let res_pills = MinResolution::ALL.into_iter().fold(row![].spacing(3), |r, m| {
                 r.push(seg_pill(m.label(), self.filter.min_res == m, Message::SetMinRes(m)))
             });
-            let sort_pills = SortOrder::ALL.into_iter().fold(row![].spacing(3), |r, s| {
-                r.push(seg_pill(s.label(), self.filter.sort == s, Message::SetSortOrder(s)))
-            });
-            let filter_bar = container(
-                row![
-                    column![text("ASPECT").size(9).color(theme::TEXT_MUTED), aspect_pills].spacing(3),
-                    column![text("MIN RES").size(9).color(theme::TEXT_MUTED), res_pills].spacing(3),
+            let mut filter_left = row![
+                column![text("ASPECT").size(9).color(theme::TEXT_MUTED), aspect_pills].spacing(3),
+                column![text("MIN RES").size(9).color(theme::TEXT_MUTED), res_pills].spacing(3),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center);
+            if caps.supports_sort {
+                let sort_pills = SortOrder::ALL.into_iter().fold(row![].spacing(3), |r, s| {
+                    r.push(seg_pill(s.label(), self.filter.sort == s, Message::SetSortOrder(s)))
+                });
+                filter_left = filter_left.push(
                     column![text("SORT").size(9).color(theme::TEXT_MUTED), sort_pills].spacing(3),
-                    Space::new().width(Length::Fill),
+                );
+            }
+            let mut filter_right = row![].spacing(6).align_y(Alignment::Center);
+            if caps.supports_rating_filter {
+                filter_right = filter_right.push(
                     button(text(self.filter.rating_label()).size(11))
                         .on_press(Message::CycleRatingMode)
                         .padding([5, 11])
-                        .style(theme::segment_button(self.filter.allow_questionable || self.filter.allow_explicit)),
+                        .style(theme::segment_button(
+                            self.filter.allow_questionable || self.filter.allow_explicit,
+                        )),
+                );
+            }
+            if caps.supports_clean_filter {
+                filter_right = filter_right.push(
                     button(text("Clean Art").size(11))
                         .on_press(Message::ToggleCleanWallpaper)
                         .padding([5, 11])
                         .style(theme::segment_button(self.filter.clean_wallpaper)),
-                    button(text("☆ Pin Album").size(11))
-                        .on_press(Message::PinSmartAlbum)
-                        .padding([5, 11])
-                        .style(theme::glass_button),
+                );
+            }
+            filter_right = filter_right.push(
+                button(text("☆ Pin Album").size(11))
+                    .on_press(Message::PinSmartAlbum)
+                    .padding([5, 11])
+                    .style(theme::glass_button),
+            );
+            let filter_bar = container(
+                row![
+                    filter_left,
+                    Space::new().width(Length::Fill),
+                    filter_right,
                 ]
                 .spacing(12)
                 .align_y(Alignment::Center)
@@ -2755,7 +2850,7 @@ impl Pr2App {
 
         let available_w = (self.win_size.0 - left_pad - 28.0).max(400.0);
         let mut grid_col = column![].spacing(8.0);
-        if let Some(err) = &self.booru_error {
+        if let Some(err) = &self.source_error {
             grid_col = grid_col.push(
                 container(
                     text(format!("Error: {err}"))
@@ -2836,7 +2931,7 @@ impl Pr2App {
         .into()
     }
 
-    fn render_photo_rows<'a>(&'a self, posts: &[BooruPost], available_w: f32) -> Element<'a, Message> {
+    fn render_photo_rows<'a>(&'a self, posts: &[ImagePost], available_w: f32) -> Element<'a, Message> {
         let gap = 8.0;
         let fav_keys: HashSet<String> = self.favorites.iter().map(|p| p.cache_key()).collect();
         let fit = if self.grid_fill {
@@ -2866,7 +2961,7 @@ impl Pr2App {
 
     fn photo_tile<'a>(
         &'a self,
-        post: &BooruPost,
+        post: &ImagePost,
         w: f32,
         h: f32,
         fit: ContentFit,
@@ -2969,14 +3064,14 @@ impl Pr2App {
 
         if self.browse_history.is_empty() {
             content = content.push(
-                container(text("No browse history yet. Open any artwork from Yande.re, Konachan, or Danbooru.").size(13).color(theme::TEXT_SECONDARY))
+                container(text("No browse history yet. Open any image from a Discover source.").size(13).color(theme::TEXT_SECONDARY))
                     .padding(36)
                     .width(Length::Fill)
                     .align_x(Alignment::Center),
             );
         } else {
             for label in ["Today", "Yesterday", "This Week", "Earlier"] {
-                let group: Vec<BooruPost> = self
+                let group: Vec<ImagePost> = self
                     .browse_history
                     .iter()
                     .filter(|i| history_bucket(i.viewed_at, now) == label)
@@ -3152,7 +3247,7 @@ impl Pr2App {
         .into()
     }
 
-    fn view_lightbox(&self, post: BooruPost) -> Element<'_, Message> {
+    fn view_lightbox(&self, post: ImagePost) -> Element<'_, Message> {
         let key = post.cache_key();
         let is_fav = self.favorites.iter().any(|p| p.cache_key() == key);
 
@@ -3189,6 +3284,24 @@ impl Pr2App {
         }
         let res_capsule = container(res_row).padding(4).style(theme::glass_capsule);
 
+        let post_label = if post.title.trim().is_empty() {
+            format!(
+                "{} #{} · {}×{} · ★ {}",
+                post.host.label(),
+                post.id,
+                post.width,
+                post.height,
+                post.score
+            )
+        } else {
+            format!(
+                "{} · {} · {}×{}",
+                post.host.label(),
+                post.title,
+                post.width,
+                post.height
+            )
+        };
         let top_bar = row![
             container(
                 row![
@@ -3196,14 +3309,7 @@ impl Pr2App {
                         .on_press(Message::CloseDetail)
                         .padding([5, 12])
                         .style(theme::segment_button(false)),
-                    text(format!(
-                        "{} #{} · {}×{} · ★ {}",
-                        post.host.label(),
-                        post.id,
-                        post.width,
-                        post.height,
-                        post.score
-                    ))
+                    text(post_label)
                     .size(12)
                     .color(theme::TEXT_SECONDARY),
                     if self.loading_studio_post {
@@ -3271,6 +3377,7 @@ impl Pr2App {
 
         let mut overlay = column![top_bar];
         if self.info_open {
+            let post_caps = post.host.capabilities();
             let mut tags_col = column![].spacing(6);
             let tags: Vec<String> = post
                 .tags
@@ -3281,42 +3388,68 @@ impl Pr2App {
             for chunk in tags.chunks(2) {
                 let mut r = row![].spacing(6);
                 for t in chunk {
-                    r = r.push(
-                        button(text(t.clone()).size(11))
-                            .on_press(Message::SearchByTag(t.clone()))
-                            .padding([4, 10])
-                            .style(theme::tag_chip),
-                    );
+                    if post_caps.supports_search {
+                        r = r.push(
+                            button(text(t.clone()).size(11))
+                                .on_press(Message::SearchByTag(t.clone()))
+                                .padding([4, 10])
+                                .style(theme::tag_chip),
+                        );
+                    } else {
+                        r = r.push(
+                            container(text(t.clone()).size(11))
+                                .padding([4, 10])
+                                .style(theme::static_tag_chip),
+                        );
+                    }
                 }
                 tags_col = tags_col.push(r);
             }
 
             let mut info_rows = column![
                 info_kv("Source", post.host.label().to_string()),
-                info_kv("Resolution", format!("{} × {}", post.width, post.height)),
-                info_kv("Rating", post.rating.to_uppercase()),
-                info_kv("Score", post.score.to_string()),
             ]
-            .spacing(6)
-            .padding(12);
+            .spacing(6);
+            if !post.title.trim().is_empty() {
+                info_rows = info_rows.push(info_kv("Title", post.title.clone()));
+            }
+            info_rows = info_rows.push(info_kv(
+                "Resolution",
+                format!("{} × {}", post.width, post.height),
+            ));
+            if post_caps.supports_rating_filter {
+                info_rows = info_rows.push(info_kv("Rating", post.rating.to_uppercase()));
+            }
+            if post_caps.supports_sort {
+                info_rows = info_rows.push(info_kv("Score", post.score.to_string()));
+            }
+            info_rows = info_rows.padding(12);
             if let Some(src_url) = post.normalized_source_url() {
                 info_rows = info_rows
                     .push(container(Space::new().height(1)).width(Length::Fill).style(theme::hairline))
                     .push(text(src_url).size(10).color(theme::ACCENT_BLUE));
             }
 
+            let mut info_col = column![
+                text("INFO").size(10).color(theme::TEXT_MUTED),
+                container(info_rows).width(Length::Fill).style(theme::inset_card),
+            ]
+            .spacing(10);
+            if !tags.is_empty() {
+                info_col = info_col
+                    .push(text(if post_caps.supports_search {
+                        "TAGS (click to search)"
+                    } else {
+                        "ARCHIVE / TAGS"
+                    }).size(10).color(theme::TEXT_MUTED))
+                    .push(tags_col);
+            }
+            info_col = info_col.push(
+                text("Keys: ←/→ Step · F Fav · Space 3D").size(10).color(theme::TEXT_MUTED),
+            );
+
             let info_panel = container(
-                scrollable(
-                    column![
-                        text("INFO").size(10).color(theme::TEXT_MUTED),
-                        container(info_rows).width(Length::Fill).style(theme::inset_card),
-                        text("TAGS (click to search)").size(10).color(theme::TEXT_MUTED),
-                        tags_col,
-                        text("Keys: ←/→ Step · F Fav · Space 3D").size(10).color(theme::TEXT_MUTED),
-                    ]
-                    .spacing(10)
-                    .padding(14),
-                ),
+                scrollable(info_col.spacing(10).padding(14)),
             )
             .width(Length::Fixed(296.0))
             .height(Length::Fill)

@@ -10,7 +10,7 @@ Built in Rust with `wgpu` (Metal on Apple Silicon macOS, DirectX 12 on Windows 1
 - **Depth-Aware Screen-Space DoF** — smooth bokeh around the active Focus Plane using the hardware `Depth32Float` buffer.
 - **Responsive Parallax & Free 3D Viewer** — zero-lag critically-damped cursor tracking with gentle pendulum afterswing, click-to-pivot `(x, y, z)`, Perspective/Orthographic toggle, and Free 3D orbit/pan/fly (`WASD`/`QE`).
 - **Low-Power Desktop Wallpaper Daemon (`pr2-daemon`)** — sits above the static wallpaper and below desktop icons; defaults to hardware max refresh rate (`Auto`), supports uncapped `Max` benchmarking, respects Low Power Mode, and drops to 0% GPU burn when settled.
-- **Booru Browser** — search, filters, tag suggestions, favorites, browse history, and wallpaper history snapshots.
+- **Multi-Source Image Browser** — pluggable connectors for Yande.re, Konachan, Danbooru, and the Bing Wallpaper Archive (country-edition selector, year-month archive tags). Search, tag suggestions, sorting, and rating controls are shown only for sources that actually support them; favorites, browse history, and wallpaper history snapshots work across all sources.
 - **Optional Depth Pro 2 Integration** — BYOM in-app Depth Pro 2 export with automatic vertical FOV estimation and progress HUD.
 
 ## Build & Run

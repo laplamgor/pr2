@@ -1,5 +1,6 @@
 pub mod booru;
 pub mod camera;
+pub mod sources;
 pub mod ipc;
 pub mod scene;
 pub mod storage;

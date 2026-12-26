@@ -204,6 +204,20 @@ pub fn accent_button(_theme: &Theme, status: button::Status) -> button::Style {
 }
 
 /// Tag chip inside Photos Detail Info Inspector.
+/// Non-interactive metadata chip (e.g. derived archive year-month tags).
+pub fn static_tag_chip(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(rgba(255, 255, 255, 0.08))),
+        border: Border {
+            color: rgba(255, 255, 255, 0.10),
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        text_color: Some(TEXT_PRIMARY),
+        ..Default::default()
+    }
+}
+
 pub fn tag_chip(_theme: &Theme, status: button::Status) -> button::Style {
     let bg = match status {
         button::Status::Hovered => rgba(10, 132, 255, 0.28),
