@@ -30,7 +30,10 @@ import numpy as np
 from PIL import Image, ImageOps
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+# MPS requires low <= high watermark ratio; PyTorch defaults low to 1.4, so
+# lowering only the high watermark raises "invalid low watermark ratio 1.4".
 os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.80")
+os.environ.setdefault("PYTORCH_MPS_LOW_WATERMARK_RATIO", "0.60")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:False")
 
 
