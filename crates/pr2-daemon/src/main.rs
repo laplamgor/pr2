@@ -91,6 +91,8 @@ fn load_scene_from_paths(
     bg_depth: Option<PathBuf>,
     fg_color: Option<PathBuf>,
     fg_depth: Option<PathBuf>,
+    ai_color: Option<PathBuf>,
+    ai_depth: Option<PathBuf>,
     encoding: DepthEncoding,
 ) -> Result<SceneAsset> {
     let mut layers = Vec::new();
@@ -110,10 +112,26 @@ fn load_scene_from_paths(
     if layers.is_empty() {
         Ok(build_demo_scene())
     } else {
+        let ai_backfill = match (ai_color, ai_depth) {
+            (Some(c), Some(d)) => load_layer_pair(
+                "AI Backfill",
+                &c,
+                &d,
+                DepthEncoding::KantaiRg16,
+                false,
+            )
+            .ok()
+            .map(|layer| pr2_core::AiBackfill {
+                layer,
+                model_id: "ai".to_string(),
+            }),
+            _ => None,
+        };
         Ok(SceneAsset {
             name: "Custom Scene".to_string(),
             layers,
             estimated_fov_deg: None,
+            ai_backfill,
         })
     }
 }
@@ -248,14 +266,22 @@ fn run_daemon(args: CliArgs) -> Result<()> {
     surface.configure(&device, &config);
 
     let mut renderer = Pr2Renderer::new(&device, format);
-    let initial_scene = load_scene_from_paths(
+    let mut current_scene = load_scene_from_paths(
         args.bg_color,
         args.bg_depth,
         args.fg_color,
         args.fg_depth,
+        None,
+        None,
         DepthEncoding::Auto,
     )?;
-    renderer.upload_scene(&device, &queue, &initial_scene, args.params.infill);
+    renderer.upload_scene(
+        &device,
+        &queue,
+        &current_scene,
+        args.params.infill,
+        args.params.ai_infill,
+    );
 
     let mut params = args.params;
     params.camera_mode = pr2_core::CameraMode::Wallpaper;
@@ -272,8 +298,19 @@ fn run_daemon(args: CliArgs) -> Result<()> {
         while let Ok((cmd, reply)) = ipc_rx.try_recv() {
             match cmd {
                 DaemonCommand::UpdateParams { params: p } => {
+                    let infill_changed =
+                        p.infill != params.infill || p.ai_infill != params.ai_infill;
                     params = p;
                     params.camera_mode = pr2_core::CameraMode::Wallpaper;
+                    if infill_changed {
+                        renderer.upload_scene(
+                            &device,
+                            &queue,
+                            &current_scene,
+                            params.infill,
+                            params.ai_infill,
+                        );
+                    }
                     dirty = true;
                 }
                 DaemonCommand::SetScenePair {
@@ -281,14 +318,31 @@ fn run_daemon(args: CliArgs) -> Result<()> {
                     bg_depth,
                     fg_color,
                     fg_depth,
+                    ai_color,
+                    ai_depth,
                     encoding,
                     params: p,
                 } => {
                     params = p;
                     params.camera_mode = pr2_core::CameraMode::Wallpaper;
-                    match load_scene_from_paths(bg_color, bg_depth, fg_color, fg_depth, encoding) {
+                    match load_scene_from_paths(
+                        bg_color,
+                        bg_depth,
+                        fg_color,
+                        fg_depth,
+                        ai_color,
+                        ai_depth,
+                        encoding,
+                    ) {
                         Ok(scene) => {
-                            renderer.upload_scene(&device, &queue, &scene, params.infill);
+                            renderer.upload_scene(
+                                &device,
+                                &queue,
+                                &scene,
+                                params.infill,
+                                params.ai_infill,
+                            );
+                            current_scene = scene;
                             dirty = true;
                         }
                         Err(err) => log::error!("Failed to load scene via IPC: {err:#}"),
@@ -298,7 +352,8 @@ fn run_daemon(args: CliArgs) -> Result<()> {
                     params = p;
                     params.camera_mode = pr2_core::CameraMode::Wallpaper;
                     let demo = build_demo_scene();
-                    renderer.upload_scene(&device, &queue, &demo, params.infill);
+                    renderer.upload_scene(&device, &queue, &demo, params.infill, params.ai_infill);
+                    current_scene = demo;
                     dirty = true;
                 }
                 DaemonCommand::SetPaused { paused } => {

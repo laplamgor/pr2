@@ -125,6 +125,8 @@ pub struct WallpaperHistoryItem {
     pub bg_depth: Option<PathBuf>,
     pub fg_color: Option<PathBuf>,
     pub fg_depth: Option<PathBuf>,
+    pub ai_color: Option<PathBuf>,
+    pub ai_depth: Option<PathBuf>,
     pub thumb_path: Option<PathBuf>,
     pub params: RenderParams,
 }
@@ -211,6 +213,8 @@ impl AppStorage {
                 bg_depth TEXT,
                 fg_color TEXT,
                 fg_depth TEXT,
+                ai_color TEXT,
+                ai_depth TEXT,
                 thumb_path TEXT,
                 params_json TEXT NOT NULL
             );
@@ -233,6 +237,26 @@ impl AppStorage {
             );
             ",
         )?;
+        // Migrate older databases that predate AI backfill columns.
+        let has_ai_color: bool = self
+            .conn
+            .prepare("PRAGMA table_info(wallpaper_history)")
+            .ok()
+            .and_then(|mut stmt| {
+                let names: Vec<String> = stmt
+                    .query_map([], |row| row.get::<_, String>(1))
+                    .ok()?
+                    .flatten()
+                    .collect();
+                Some(names.iter().any(|n| n == "ai_color"))
+            })
+            .unwrap_or(false);
+        if !has_ai_color {
+            let _ = self.conn.execute_batch(
+                "ALTER TABLE wallpaper_history ADD COLUMN ai_color TEXT;
+                 ALTER TABLE wallpaper_history ADD COLUMN ai_depth TEXT;",
+            );
+        }
         Ok(())
     }
 
@@ -378,8 +402,8 @@ impl AppStorage {
         let params_json = serde_json::to_string(&item.params)?;
         let pstr = |p: &Option<PathBuf>| p.as_ref().map(|x| x.to_string_lossy().into_owned());
         self.conn.execute(
-            "INSERT INTO wallpaper_history(applied_at, title, bg_color, bg_depth, fg_color, fg_depth, thumb_path, params_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO wallpaper_history(applied_at, title, bg_color, bg_depth, fg_color, fg_depth, ai_color, ai_depth, thumb_path, params_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 if item.applied_at == 0 { now_unix() } else { item.applied_at },
                 item.title,
@@ -387,6 +411,8 @@ impl AppStorage {
                 pstr(&item.bg_depth),
                 pstr(&item.fg_color),
                 pstr(&item.fg_depth),
+                pstr(&item.ai_color),
+                pstr(&item.ai_depth),
                 pstr(&item.thumb_path),
                 params_json,
             ],
@@ -396,14 +422,14 @@ impl AppStorage {
 
     pub fn list_wallpaper_history(&self, limit: usize) -> Vec<WallpaperHistoryItem> {
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT id, applied_at, title, bg_color, bg_depth, fg_color, fg_depth, thumb_path, params_json
+            "SELECT id, applied_at, title, bg_color, bg_depth, fg_color, fg_depth, ai_color, ai_depth, thumb_path, params_json
              FROM wallpaper_history ORDER BY applied_at DESC, id DESC LIMIT ?1",
         ) else {
             return Vec::new();
         };
         let to_path = |s: Option<String>| s.filter(|v| !v.is_empty()).map(PathBuf::from);
         stmt.query_map(params![limit as i64], |row| {
-            let params_json: String = row.get(8)?;
+            let params_json: String = row.get(10)?;
             let params = serde_json::from_str::<RenderParams>(&params_json).unwrap_or_default();
             Ok(WallpaperHistoryItem {
                 id: row.get(0)?,
@@ -413,7 +439,9 @@ impl AppStorage {
                 bg_depth: to_path(row.get(4)?),
                 fg_color: to_path(row.get(5)?),
                 fg_depth: to_path(row.get(6)?),
-                thumb_path: to_path(row.get(7)?),
+                ai_color: to_path(row.get(7)?),
+                ai_depth: to_path(row.get(8)?),
+                thumb_path: to_path(row.get(9)?),
                 params,
             })
         })
@@ -614,6 +642,8 @@ mod tests {
                 bg_depth: None,
                 fg_color: None,
                 fg_depth: None,
+                ai_color: None,
+                ai_depth: None,
                 thumb_path: None,
                 params: RenderParams::default(),
             })

@@ -103,6 +103,7 @@ pub struct Pr2Renderer {
     pub total_splats: usize,
     pub total_cliff_splats: usize,
     pub uploaded_infill: InfillMode,
+    pub uploaded_ai_infill: bool,
 }
 
 impl Pr2Renderer {
@@ -490,6 +491,7 @@ impl Pr2Renderer {
             total_splats: 0,
             total_cliff_splats: 0,
             uploaded_infill: InfillMode::Diffusion,
+            uploaded_ai_infill: false,
         }
     }
 
@@ -499,15 +501,35 @@ impl Pr2Renderer {
         queue: &wgpu::Queue,
         scene: &SceneAsset,
         infill: InfillMode,
+        ai_infill: bool,
     ) {
         self.layers.clear();
         self.total_splats = 0;
         self.total_cliff_splats = 0;
         self.scene_name = scene.name.clone();
         self.uploaded_infill = infill;
+        self.uploaded_ai_infill = ai_infill;
 
+        // When AI backfill is enabled and available, render it first (behind all
+        // original layers) WITH the selected 3DGS infill mode so Diffusion/Telea/
+        // Dream can fill any secondary cliffs, outer border skirts, or bokeh on
+        // the backfill plate. Upload front layers with InfillMode::Off so
+        // procedural infill splats never paint over the AI backfill.
+        let use_ai = ai_infill && scene.ai_backfill.is_some();
+        if use_ai {
+            if let Some(backfill) = &scene.ai_backfill {
+                let gpu_backfill = self.upload_layer(device, queue, &backfill.layer, infill);
+                self.total_splats += gpu_backfill.splat_count as usize;
+                if let Some(ref h) = gpu_backfill.hybrid {
+                    self.total_cliff_splats += h.cliff_splat_count as usize;
+                }
+                self.layers.push(gpu_backfill);
+            }
+        }
+
+        let front_infill = if use_ai { InfillMode::Off } else { infill };
         for layer in &scene.layers {
-            let gpu_layer = self.upload_layer(device, queue, layer, infill);
+            let gpu_layer = self.upload_layer(device, queue, layer, front_infill);
             self.total_splats += gpu_layer.splat_count as usize;
             if let Some(ref h) = gpu_layer.hybrid {
                 self.total_cliff_splats += h.cliff_splat_count as usize;
@@ -1226,7 +1248,7 @@ pub fn verify_gpu_pipelines() -> Result<GpuVerifyReport> {
     let view = tex.create_view(&Default::default());
 
     let mut renderer = Pr2Renderer::new(&device, format);
-    renderer.upload_scene(&device, &queue, &scene, InfillMode::Diffusion);
+    renderer.upload_scene(&device, &queue, &scene, InfillMode::Diffusion, false);
     let base_params = RenderParams::default();
     let save_dir = std::env::var_os("PR2_SAVE_VERIFY_DIR");
 

@@ -137,9 +137,9 @@ pub enum InfillMode {
     /// No disocclusion infill (raw single-view surfels only).
     Off,
     /// Multi-scale push-pull Gaussian diffusion pyramid background inpainting.
-    /// (Legacy `skirt` / `patch_clone` settings migrate here.)
+    /// (Legacy `skirt` / `patch_clone` / `ai` settings migrate here.)
     #[default]
-    #[serde(alias = "skirt", alias = "patch_clone")]
+    #[serde(alias = "skirt", alias = "patch_clone", alias = "ai", alias = "neural", alias = "nn")]
     Diffusion,
     /// Iterative boundary-marching extrapolation weighted by distance & depth similarity.
     Telea,
@@ -243,6 +243,10 @@ pub struct RenderParams {
     pub camera_mode: CameraMode,
     #[serde(default)]
     pub infill: InfillMode,
+    /// Enable the AI-inpainted background backfill plate behind original layers.
+    /// Can be combined with any 3DGS `InfillMode` (`Off`, `Diffusion`, `Telea`, `DreamBlur`).
+    #[serde(default)]
+    pub ai_infill: bool,
     #[serde(default)]
     pub display_mode: DisplayMode,
     /// Depth relief / parallax displacement magnitude (0.0 ..= 0.14).
@@ -298,6 +302,7 @@ impl Default for RenderParams {
             projection: ProjectionMode::Perspective,
             camera_mode: CameraMode::Wallpaper,
             infill: InfillMode::Diffusion,
+            ai_infill: false,
             display_mode: DisplayMode::Color,
             strength: 0.055,
             focus: 0.50,
@@ -418,6 +423,14 @@ impl LayerAsset {
     }
 }
 
+/// Optional AI-generated background/backfill plate rendered behind the
+/// original layers when `RenderParams::ai_infill` is enabled.
+#[derive(Debug, Clone)]
+pub struct AiBackfill {
+    pub layer: LayerAsset,
+    pub model_id: String,
+}
+
 /// Complete multi-layer scene (sorted back-to-front: index 0 is farthest background).
 #[derive(Debug, Clone)]
 pub struct SceneAsset {
@@ -425,6 +438,8 @@ pub struct SceneAsset {
     pub layers: Vec<LayerAsset>,
     /// Optional vertical FOV (degrees) estimated by Depth Pro 2's focal length head.
     pub estimated_fov_deg: Option<f32>,
+    /// AI-inpainted hidden background layer for Free3D disocclusion.
+    pub ai_backfill: Option<AiBackfill>,
 }
 
 impl SceneAsset {
@@ -622,6 +637,7 @@ pub fn load_scene_from_dir(dir: &Path) -> Result<(SceneAsset, RenderParams)> {
             name: manifest.name,
             layers,
             estimated_fov_deg: None,
+            ai_backfill: None,
         },
         manifest.params,
     ))
@@ -895,6 +911,7 @@ pub fn build_procedural_demo_scene() -> SceneAsset {
             false,
         )],
         estimated_fov_deg: None,
+        ai_backfill: None,
     }
 }
 
@@ -948,6 +965,7 @@ mod tests {
             name: "Flat Scene".to_string(),
             layers: vec![layer],
             estimated_fov_deg: None,
+            ai_backfill: None,
         };
         assert!(!scene.has_real_depth());
     }

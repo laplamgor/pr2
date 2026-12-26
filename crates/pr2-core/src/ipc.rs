@@ -12,6 +12,10 @@ pub enum DaemonCommand {
         bg_depth: Option<PathBuf>,
         fg_color: Option<PathBuf>,
         fg_depth: Option<PathBuf>,
+        #[serde(default)]
+        ai_color: Option<PathBuf>,
+        #[serde(default)]
+        ai_depth: Option<PathBuf>,
         encoding: DepthEncoding,
         params: RenderParams,
     },

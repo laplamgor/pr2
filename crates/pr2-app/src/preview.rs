@@ -56,10 +56,15 @@ impl shader::Primitive for PreviewPrimitive {
     ) {
         if pipeline.uploaded_version != self.scene_version
             || pipeline.renderer.uploaded_infill != self.params.infill
+            || pipeline.renderer.uploaded_ai_infill != self.params.ai_infill
         {
-            pipeline
-                .renderer
-                .upload_scene(device, queue, &self.scene, self.params.infill);
+            pipeline.renderer.upload_scene(
+                device,
+                queue,
+                &self.scene,
+                self.params.infill,
+                self.params.ai_infill,
+            );
             pipeline.uploaded_version = self.scene_version;
         }
         let scale = viewport.scale_factor();

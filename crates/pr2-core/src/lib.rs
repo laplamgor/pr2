@@ -10,9 +10,9 @@ pub use camera::{
 };
 pub use ipc::{DaemonCommand, DaemonStatus, ipc_endpoint};
 pub use scene::{
-    CameraMode, DepthEncoding, DisplayMode, InfillMode, LayerAsset, LayerSpec, ProjectionMode,
-    RenderParams, SceneAsset, SceneManifest, SplatTech, build_demo_scene, decode_depth_image,
-    demo_scene_dir, load_layer_pair, load_scene_from_dir,
+    AiBackfill, CameraMode, DepthEncoding, DisplayMode, InfillMode, LayerAsset, LayerSpec,
+    ProjectionMode, RenderParams, SceneAsset, SceneManifest, SplatTech, build_demo_scene,
+    decode_depth_image, demo_scene_dir, load_layer_pair, load_scene_from_dir,
 };
 pub use storage::{
     AppStorage, BrowseHistoryItem, SearchHistoryItem, SmartAlbum, TagSuggestion, ThumbDiskCache,

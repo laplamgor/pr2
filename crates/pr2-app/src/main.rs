@@ -4,8 +4,10 @@ mod preview;
 mod theme;
 
 use depth_manager::{
-    HardwareProfile, ModelPresetInfo, clean_unused_models, detect_hardware, format_bytes,
-    open_folder, read_progress_file, scan_models, torch_checkpoints_dir, total_cache_bytes,
+    HardwareProfile, InpaintModelInfo, ModelPresetInfo, clean_unused_inpaint_models,
+    clean_unused_models, detect_hardware, format_bytes, open_folder, read_progress_file,
+    recommended_inpaint_model, remove_inpaint_path, scan_inpaint_models, scan_models,
+    torch_checkpoints_dir, total_cache_bytes, total_inpaint_bytes,
 };
 use iced::widget::{
     Space, button, column, container, image as img, progress_bar, row, scrollable, shader, slider,
@@ -17,11 +19,11 @@ use pr2_core::sources::{
     autocomplete_suggestions, download_image_bytes, fetch_posts, fetch_source_tags,
 };
 use pr2_core::{
-    AppStorage, BrowseHistoryItem, CameraMode, DaemonCommand, DaemonStatus, DepthEncoding,
-    DisplayMode, FreeCamera, InfillMode, LayerAsset, ParallaxCamera, ProjectionMode, RenderParams,
-    SceneAsset, SearchHistoryItem, SmartAlbum, SplatTech, TagSuggestion, ThumbDiskCache,
-    WallpaperHistoryItem, build_demo_scene, demo_scene_dir, ipc_endpoint, load_layer_pair,
-    scenes_dir,
+    AiBackfill, AppStorage, BrowseHistoryItem, CameraMode, DaemonCommand, DaemonStatus,
+    DepthEncoding, DisplayMode, FreeCamera, InfillMode, LayerAsset, ParallaxCamera,
+    ProjectionMode, RenderParams, SceneAsset, SearchHistoryItem, SmartAlbum, SplatTech,
+    TagSuggestion, ThumbDiskCache, WallpaperHistoryItem, build_demo_scene, demo_scene_dir,
+    ipc_endpoint, load_layer_pair, scenes_dir,
 };
 use preview::PreviewProgram;
 use std::collections::{HashMap, HashSet};
@@ -115,6 +117,24 @@ enum Message {
     RefreshDepthModels,
     OpenDepthCacheFolder,
     DismissDepthError,
+
+    // AI Inpainting Models & Backfill
+    ToggleAiInfill,
+    GenerateAiInfill,
+    AiInfillFinished {
+        model_id: String,
+        elapsed_secs: f32,
+        result: Result<LayerAsset, String>,
+    },
+    SelectInpaintModel(String),
+    DownloadInpaintModel(String),
+    DownloadInpaintModelDone {
+        model_id: String,
+        result: Result<(), String>,
+    },
+    DeleteInpaintModel(PathBuf),
+    CleanUnusedInpaintModels,
+    RefreshInpaintModels,
 
     // Booru Grid & Filter Controls
     SetSearchQuery(String),
@@ -222,8 +242,11 @@ struct Pr2App {
     status_toast: String,
     daemon_status: Option<DaemonStatus>,
     depth_pro2_running: bool,
+    inpaint_running: bool,
     selected_depth_model: String,
     depth_models: Vec<ModelPresetInfo>,
+    selected_inpaint_model: String,
+    inpaint_models: Vec<InpaintModelInfo>,
     depth_progress: f32,
     depth_stage: String,
     depth_started_at: Option<Instant>,
@@ -369,6 +392,29 @@ fn snapshot_scene_for_history(
         }
     }
 
+    let mut saved_ai = None;
+    if let Some(backfill) = &scene.ai_backfill {
+        let out_c = dir.join("ai_color.png");
+        let out_d = dir.join("ai_depth.png");
+        let color_ok = image::RgbaImage::from_raw(
+            backfill.layer.width,
+            backfill.layer.height,
+            backfill.layer.color_rgba.clone(),
+        )
+        .map(|img| img.save(&out_c).is_ok())
+        .unwrap_or(false);
+        let depth_ok = image::RgbaImage::from_raw(
+            backfill.layer.width,
+            backfill.layer.height,
+            backfill.layer.depth_rg16.clone(),
+        )
+        .map(|img| img.save(&out_d).is_ok())
+        .unwrap_or(false);
+        if color_ok && depth_ok {
+            saved_ai = Some((out_c, out_d));
+        }
+    }
+
     // Generate compact preview thumbnail for Wallpaper History grid.
     let thumb_path = if let Some(base) = scene.layers.first() {
         if let Some(rgba) =
@@ -397,6 +443,8 @@ fn snapshot_scene_for_history(
         bg_depth: saved_bg.as_ref().map(|(_, d)| d.clone()),
         fg_color: saved_fg.as_ref().map(|(c, _)| c.clone()),
         fg_depth: saved_fg.as_ref().map(|(_, d)| d.clone()),
+        ai_color: saved_ai.as_ref().map(|(c, _)| c.clone()),
+        ai_depth: saved_ai.as_ref().map(|(_, d)| d.clone()),
         thumb_path,
         params,
     })
@@ -416,8 +464,11 @@ impl Pr2App {
         let smart_albums = storage.list_smart_albums();
         let wp_thumbs = load_wp_thumbs(&wallpaper_history);
         let depth_models = scan_models();
+        let inpaint_models = scan_inpaint_models();
         let hw_profile = detect_hardware();
         let default_model = hw_profile.recommended_model.to_string();
+        let default_inpaint_model =
+            recommended_inpaint_model(hw_profile.recommended_model).to_string();
 
         let scene = Arc::new(build_demo_scene());
         let studio_2d_handle = scene
@@ -471,8 +522,11 @@ impl Pr2App {
                 status_toast: summary,
                 daemon_status: None,
                 depth_pro2_running: false,
+                inpaint_running: false,
                 selected_depth_model: default_model,
                 depth_models,
+                selected_inpaint_model: default_inpaint_model,
+                inpaint_models,
                 depth_progress: 0.0,
                 depth_stage: String::new(),
                 depth_started_at: None,
@@ -525,6 +579,78 @@ impl Pr2App {
         self.search_history = self.storage.list_search_history(24);
         self.wallpaper_history = self.storage.list_wallpaper_history(60);
         self.smart_albums = self.storage.list_smart_albums();
+    }
+
+    fn selected_inpaint_label(&self) -> String {
+        self.inpaint_models
+            .iter()
+            .find(|m| m.id == self.selected_inpaint_model)
+            .map(|m| m.label.to_string())
+            .unwrap_or_else(|| self.selected_inpaint_model.clone())
+    }
+
+    fn start_ai_inpaint_task(&mut self) -> Task<Message> {
+        if self.inpaint_running || self.depth_pro2_running {
+            return Task::none();
+        }
+        let Some((python, script)) = find_inpaint_runner() else {
+            let msg = "Inpaint runner not found (.venv & scripts/inpaint_backfill.py)".to_string();
+            self.depth_error = Some(msg.clone());
+            self.status_toast = msg;
+            return Task::none();
+        };
+        let Some(target_layer) = self
+            .scene
+            .layers
+            .iter()
+            .find(|l| l.has_real_depth && !l.is_foreground)
+            .or_else(|| self.scene.layers.iter().find(|l| l.has_real_depth))
+            .cloned()
+        else {
+            let msg = "Generate Depth Pro 2 first before running AI inpainting.".to_string();
+            self.depth_error = Some(msg.clone());
+            self.status_toast = msg;
+            return Task::none();
+        };
+
+        let model_id = self.selected_inpaint_model.clone();
+        let model_label = self.selected_inpaint_label();
+        self.inpaint_running = true;
+        self.depth_error = None;
+        self.depth_progress = 4.0;
+        self.depth_stage = format!("Starting {model_label}...");
+        self.depth_started_at = Some(Instant::now());
+        self.status_toast = format!("Running AI inpainting ({model_label})...");
+
+        let job_id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let job_dir = scenes_dir().join(format!("ai_{job_id}"));
+        let progress_file = job_dir.join("progress.txt");
+        self.depth_progress_file = Some(progress_file.clone());
+
+        Task::perform(
+            async move {
+                let t0 = Instant::now();
+                let res = run_inpaint_job(
+                    python,
+                    script,
+                    model_id.clone(),
+                    Arc::new(target_layer),
+                    job_dir,
+                    progress_file,
+                )
+                .await;
+                let elapsed_secs = t0.elapsed().as_secs_f32();
+                Message::AiInfillFinished {
+                    model_id,
+                    elapsed_secs,
+                    result: res.map_err(|e| format!("{e:#}")),
+                }
+            },
+            |msg| msg,
+        )
     }
 
     fn maybe_sync_tags(&mut self, host: ImageSource) -> Task<Message> {
@@ -618,13 +744,15 @@ impl Pr2App {
 
     fn apply_current_scene_to_desktop(&mut self) -> Task<Message> {
         // Persist a permanent snapshot into Wallpaper History!
-        if let Ok(snap) = snapshot_scene_for_history(
+        let snap = snapshot_scene_for_history(
             &self.scene,
             &self.bg_paths,
             &self.fg_paths,
             self.params,
-        ) {
-            if let Ok(id) = self.storage.record_wallpaper(&snap) {
+        )
+        .ok();
+        if let Some(snap) = &snap {
+            if let Ok(id) = self.storage.record_wallpaper(snap) {
                 if let Some(tp) = &snap.thumb_path {
                     if let Ok(bytes) = std::fs::read(tp) {
                         self.wp_thumbs.insert(id, img::Handle::from_bytes(bytes));
@@ -640,6 +768,8 @@ impl Pr2App {
                 bg_depth: self.bg_paths.as_ref().map(|(_, d)| d.clone()),
                 fg_color: self.fg_paths.as_ref().map(|(c, _)| c.clone()),
                 fg_depth: self.fg_paths.as_ref().map(|(_, d)| d.clone()),
+                ai_color: snap.as_ref().and_then(|s| s.ai_color.clone()),
+                ai_depth: snap.as_ref().and_then(|s| s.ai_depth.clone()),
                 encoding: DepthEncoding::Auto,
                 params: self.params,
             }
@@ -692,6 +822,7 @@ impl Pr2App {
                     }
                     NavPage::Settings => {
                         self.depth_models = scan_models();
+                        self.inpaint_models = scan_inpaint_models();
                         Task::none()
                     }
                 }
@@ -855,7 +986,7 @@ impl Pr2App {
                         self.fps_sample_at = now;
                     }
                 }
-                if self.depth_pro2_running || self.downloading_model.is_some() {
+                if self.depth_pro2_running || self.inpaint_running || self.downloading_model.is_some() {
                     self.spinner_frame = self.spinner_frame.wrapping_add(1);
                     if let Some(pf) = &self.depth_progress_file {
                         if let Some((pct, stage)) = read_progress_file(pf) {
@@ -966,6 +1097,20 @@ impl Pr2App {
                 self.push_live_params();
                 Task::none()
             }
+            Message::ToggleAiInfill => {
+                self.params.ai_infill = !self.params.ai_infill;
+                self.push_live_params();
+                if self.params.ai_infill && !self.inpaint_running {
+                    let needs_backfill = match &self.scene.ai_backfill {
+                        Some(b) => b.model_id != self.selected_inpaint_model,
+                        None => true,
+                    };
+                    if needs_backfill {
+                        return self.start_ai_inpaint_task();
+                    }
+                }
+                Task::none()
+            }
             Message::CycleDisplayMode => {
                 self.params.display_mode = match self.params.display_mode {
                     DisplayMode::Color => DisplayMode::Depth,
@@ -1074,6 +1219,7 @@ impl Pr2App {
                             name: name.clone(),
                             layers: vec![layer],
                             estimated_fov_deg: None,
+                            ai_backfill: None,
                         });
                         self.scene_version += 1;
                         self.rebuild_2d_handle();
@@ -1099,7 +1245,7 @@ impl Pr2App {
                 Task::none()
             }
             Message::GenerateDepthPro2 => {
-                if self.depth_pro2_running {
+                if self.depth_pro2_running || self.inpaint_running {
                     return Task::none();
                 }
                 let Some((python, script)) = find_depth_pro2_runner() else {
@@ -1204,7 +1350,7 @@ impl Pr2App {
                 Task::none()
             }
             Message::DownloadDepthModel(model_id) => {
-                if self.downloading_model.is_some() || self.depth_pro2_running {
+                if self.downloading_model.is_some() || self.depth_pro2_running || self.inpaint_running {
                     return Task::none();
                 }
                 let Some((python, script)) = find_depth_pro2_runner() else {
@@ -1299,6 +1445,140 @@ impl Pr2App {
             }
             Message::DismissDepthError => {
                 self.depth_error = None;
+                Task::none()
+            }
+
+            // --- AI Inpainting Models & Backfill ---
+            Message::GenerateAiInfill => self.start_ai_inpaint_task(),
+            Message::AiInfillFinished {
+                model_id,
+                elapsed_secs,
+                result,
+            } => {
+                self.inpaint_running = false;
+                self.depth_started_at = None;
+                self.depth_progress_file = None;
+                self.depth_progress = 0.0;
+                self.depth_stage.clear();
+                self.inpaint_models = scan_inpaint_models();
+                match result {
+                    Ok(layer) => {
+                        let mut scene = (*self.scene).clone();
+                        scene.ai_backfill = Some(AiBackfill {
+                            layer,
+                            model_id: model_id.clone(),
+                        });
+                        self.scene = Arc::new(scene);
+                        self.scene_version += 1;
+                        self.params.ai_infill = true;
+                        self.push_live_params();
+                        self.depth_error = None;
+                        self.status_toast = format!(
+                            "AI Inpaint ({model_id}) complete in {elapsed_secs:.1}s"
+                        );
+                    }
+                    Err(e) => {
+                        self.depth_error = Some(e.clone());
+                        self.status_toast = format!("AI Inpaint failed: {e}");
+                    }
+                }
+                Task::none()
+            }
+            Message::SelectInpaintModel(id) => {
+                self.selected_inpaint_model = id.clone();
+                self.status_toast = format!("Selected inpaint model: {id}");
+                Task::none()
+            }
+            Message::DownloadInpaintModel(model_id) => {
+                if self.downloading_model.is_some()
+                    || self.depth_pro2_running
+                    || self.inpaint_running
+                {
+                    return Task::none();
+                }
+                let Some((python, script)) = find_inpaint_runner() else {
+                    self.status_toast =
+                        "Inpaint runner not found (.venv & scripts/inpaint_backfill.py)"
+                            .to_string();
+                    return Task::none();
+                };
+                let pf = std::env::temp_dir().join(format!("pr2-inpaint-dl-{model_id}.txt"));
+                let _ = std::fs::remove_file(&pf);
+                self.downloading_model = Some(model_id.clone());
+                self.depth_progress = 5.0;
+                self.depth_stage = format!("Downloading {model_id}...");
+                self.depth_started_at = Some(Instant::now());
+                self.depth_progress_file = Some(pf.clone());
+                let model_ret = model_id.clone();
+                Task::perform(
+                    async move {
+                        let out = tokio::process::Command::new(&python)
+                            .arg(&script)
+                            .arg("--download-only")
+                            .arg("--model")
+                            .arg(&model_id)
+                            .arg("--progress-file")
+                            .arg(&pf)
+                            .output()
+                            .await;
+                        match out {
+                            Ok(o) if o.status.success() => Ok(()),
+                            Ok(o) => {
+                                let err = String::from_utf8_lossy(&o.stderr);
+                                Err(err.lines().last().unwrap_or("Download failed").to_string())
+                            }
+                            Err(e) => Err(format!("{e}")),
+                        }
+                    },
+                    move |result| Message::DownloadInpaintModelDone {
+                        model_id: model_ret,
+                        result,
+                    },
+                )
+            }
+            Message::DownloadInpaintModelDone { model_id, result } => {
+                self.downloading_model = None;
+                self.depth_started_at = None;
+                self.depth_progress_file = None;
+                self.depth_progress = 0.0;
+                self.depth_stage.clear();
+                self.inpaint_models = scan_inpaint_models();
+                match result {
+                    Ok(()) => self.status_toast = format!("Downloaded {model_id}"),
+                    Err(e) => self.status_toast = format!("Download failed: {e}"),
+                }
+                Task::none()
+            }
+            Message::DeleteInpaintModel(path) => {
+                match remove_inpaint_path(&path) {
+                    Ok(()) => {
+                        self.inpaint_models = scan_inpaint_models();
+                        self.status_toast = format!(
+                            "Deleted {}",
+                            path.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        );
+                    }
+                    Err(e) => self.status_toast = format!("Delete failed: {e}"),
+                }
+                Task::none()
+            }
+            Message::CleanUnusedInpaintModels => {
+                let (deleted, freed) = clean_unused_inpaint_models(&self.selected_inpaint_model);
+                self.inpaint_models = scan_inpaint_models();
+                self.status_toast = if deleted == 0 {
+                    "No unused inpainting weights found".to_string()
+                } else {
+                    format!(
+                        "Removed {deleted} unused inpaint weight file(s) — freed {}",
+                        format_bytes(freed)
+                    )
+                };
+                Task::none()
+            }
+            Message::RefreshInpaintModels => {
+                self.inpaint_models = scan_inpaint_models();
                 Task::none()
             }
 
@@ -1544,10 +1824,26 @@ impl Pr2App {
                     self.status_toast = "Saved wallpaper files no longer exist on disk".into();
                     return Task::none();
                 }
+                let ai_backfill = match (&item.ai_color, &item.ai_depth) {
+                    (Some(c), Some(d)) => load_layer_pair(
+                        "AI Backfill",
+                        c,
+                        d,
+                        DepthEncoding::KantaiRg16,
+                        false,
+                    )
+                    .ok()
+                    .map(|layer| AiBackfill {
+                        layer,
+                        model_id: self.selected_inpaint_model.clone(),
+                    }),
+                    _ => None,
+                };
                 self.scene = Arc::new(SceneAsset {
                     name: item.title.clone(),
                     layers,
                     estimated_fov_deg: None,
+                    ai_backfill,
                 });
                 self.scene_version += 1;
                 self.rebuild_2d_handle();
@@ -1743,6 +2039,7 @@ impl Pr2App {
                                 raw,
                             )],
                             estimated_fov_deg: None,
+                            ai_backfill: None,
                         })
                     },
                     move |result| Message::StudioImageReady {
@@ -1881,7 +2178,7 @@ impl Pr2App {
                 _ => None,
             }
         });
-        let tick = if self.depth_pro2_running || self.downloading_model.is_some() {
+        let tick = if self.depth_pro2_running || self.inpaint_running || self.downloading_model.is_some() {
             iced::time::every(Duration::from_millis(80)).map(Message::Tick)
         } else if self.nav == NavPage::Studio && self.params.target_fps >= 9999 {
             iced::time::every(Duration::from_millis(1)).map(Message::Tick)
@@ -2030,7 +2327,7 @@ impl Pr2App {
             .push(Space::new().height(10))
             .push(text("SYSTEM").size(10).color(theme::TEXT_MUTED))
             .push(sidebar_row(
-                "Depth Pro 2 Settings",
+                "Model Settings",
                 Some(icons::SidebarIcon::Settings),
                 self.nav == NavPage::Settings,
                 NavPage::Settings,
@@ -2266,7 +2563,7 @@ impl Pr2App {
             overlay = overlay.push(Space::new().height(Length::Fill));
         }
 
-        if self.depth_pro2_running {
+        if self.depth_pro2_running || self.inpaint_running {
             const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
             let spin = SPIN[self.spinner_frame % SPIN.len()];
             let elapsed = self
@@ -2303,7 +2600,7 @@ impl Pr2App {
         }
 
         if let Some(ref err) = self.depth_error {
-            if !self.depth_pro2_running {
+            if !self.depth_pro2_running && !self.inpaint_running {
                 overlay = overlay.push(
                     container(
                         container(
@@ -2311,7 +2608,7 @@ impl Pr2App {
                                 text(err.clone())
                                     .size(11.5)
                                     .color(Color::from_rgb(1.0, 0.62, 0.62)),
-                                button(text("Depth Settings").size(11))
+                                button(text("Model Settings").size(11))
                                     .on_press(Message::Navigate(NavPage::Settings))
                                     .padding([5, 11])
                                     .style(theme::accent_button),
@@ -2429,7 +2726,10 @@ impl Pr2App {
                 })
                 .size(11),
             )
-            .on_press_maybe((!self.depth_pro2_running).then_some(Message::GenerateDepthPro2))
+            .on_press_maybe(
+                (!self.depth_pro2_running && !self.inpaint_running)
+                    .then_some(Message::GenerateDepthPro2),
+            )
             .padding([7, 12])
             .width(Length::Fill)
             .style(theme::accent_button),
@@ -2521,6 +2821,39 @@ impl Pr2App {
                 tip_pill("Dream", self.params.infill == InfillMode::DreamBlur, Message::SetInfill(InfillMode::DreamBlur), InfillMode::DreamBlur.description()),
             ]
             .spacing(4),
+            row![
+                tip_pill(
+                    "AI Backfill",
+                    self.params.ai_infill,
+                    Message::ToggleAiInfill,
+                    "Layer an AI-inpainted background plate behind the scene. Combines with any 3DGS infill above (Off for pure AI, or Diffusion/Telea/Dream for hybrid border & gap fill).",
+                ),
+                button(
+                    text(if self.inpaint_running {
+                        "Inpainting…"
+                    } else if self.scene.ai_backfill.is_some() {
+                        "Regenerate AI"
+                    } else {
+                        "Generate AI Inpaint"
+                    })
+                    .size(10),
+                )
+                .on_press_maybe(
+                    (!self.inpaint_running && !self.depth_pro2_running)
+                        .then_some(Message::GenerateAiInfill),
+                )
+                .padding([5, 10])
+                .style(theme::glass_button),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+            text(format!(
+                "AI model: {} · Combine with {} infill",
+                self.selected_inpaint_label(),
+                self.params.infill.short_label(),
+            ))
+            .size(10)
+            .color(theme::TEXT_MUTED),
             text(self.params.infill.description()).size(10).color(theme::TEXT_MUTED),
             thin_slider(
                 "3DGS Splat Scale",
@@ -3475,11 +3808,18 @@ impl Pr2App {
     fn view_settings(&self) -> Element<'_, Message> {
         let left_pad = if self.sidebar_open { 248.0 } else { 14.0 };
         let cache_dir = torch_checkpoints_dir();
-        let total_sz = format_bytes(total_cache_bytes(&self.depth_models));
+        let total_sz = format_bytes(
+            total_cache_bytes(&self.depth_models) + total_inpaint_bytes(&self.inpaint_models),
+        );
         let runner_status = match find_depth_pro2_runner() {
             Some((py, _)) => format!("Ready · {}", py.display()),
             None => "Missing .venv or scripts/depth_pro2_export.py".to_string(),
         };
+        let inpaint_runner_status = match find_inpaint_runner() {
+            Some((py, _)) => format!("Ready · {}", py.display()),
+            None => "Missing .venv or scripts/inpaint_backfill.py".to_string(),
+        };
+        let recommended_inpaint = recommended_inpaint_model(self.hw_profile.recommended_model);
 
         let unused_models: Vec<&ModelPresetInfo> = self
             .depth_models
@@ -3525,7 +3865,7 @@ impl Pr2App {
                         .on_press(Message::ToggleSidebar)
                         .padding([4, 9])
                         .style(theme::segment_button(false)),
-                    text("Depth Pro 2 Settings").size(14).color(Color::WHITE),
+                    text("Model Settings").size(14).color(Color::WHITE),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center)
@@ -3565,7 +3905,9 @@ impl Pr2App {
                 );
             }
             if !is_installed && !m.is_shared {
-                let busy = self.downloading_model.is_some() || self.depth_pro2_running;
+                let busy = self.downloading_model.is_some()
+                    || self.depth_pro2_running
+                    || self.inpaint_running;
                 actions = actions.push(
                     button(text(if is_downloading { "Downloading…" } else { "Download" }).size(11))
                         .on_press_maybe((!busy).then_some(Message::DownloadDepthModel(m.id.to_string())))
@@ -3644,14 +3986,158 @@ impl Pr2App {
             models_col = models_col.push(render_model_row(m));
         }
 
+        let render_inpaint_row = |m: &InpaintModelInfo| -> Element<'_, Message> {
+            let is_installed = m.installed_path.is_some();
+            let is_active = self.selected_inpaint_model == m.id;
+            let is_downloading = self.downloading_model.as_deref() == Some(m.id);
+            let dot_col = if is_installed {
+                theme::STATUS_GREEN
+            } else {
+                theme::TEXT_MUTED
+            };
+
+            let mut actions = row![].spacing(6).align_y(Alignment::Center);
+            actions = actions.push(
+                button(text(if is_active { "Active" } else { "Use" }).size(11))
+                    .on_press(Message::SelectInpaintModel(m.id.to_string()))
+                    .padding([5, 12])
+                    .style(if is_active {
+                        theme::accent_button
+                    } else {
+                        theme::glass_button
+                    }),
+            );
+            if !is_installed {
+                let busy = self.downloading_model.is_some()
+                    || self.depth_pro2_running
+                    || self.inpaint_running;
+                actions = actions.push(
+                    button(text(if is_downloading { "Downloading…" } else { "Download" }).size(11))
+                        .on_press_maybe(
+                            (!busy).then_some(Message::DownloadInpaintModel(m.id.to_string())),
+                        )
+                        .padding([5, 12])
+                        .style(theme::glass_button),
+                );
+            }
+            if let Some(ref p) = m.installed_path {
+                actions = actions.push(
+                    button(text("Delete").size(11))
+                        .on_press(Message::DeleteInpaintModel(p.clone()))
+                        .padding([5, 11])
+                        .style(theme::glass_button),
+                );
+            }
+
+            let size_label = if is_installed {
+                format!("{} · {}", format_bytes(m.installed_bytes), m.speed_hint)
+            } else {
+                format!("{} · {} (not downloaded)", m.approx_size, m.speed_hint)
+            };
+            let is_recommended = m.id == recommended_inpaint;
+
+            container(
+                row![
+                    container(Space::new().width(8).height(8)).style(move |_| {
+                        container::Style {
+                            background: Some(iced::Background::Color(dot_col)),
+                            border: iced::Border {
+                                radius: 999.0.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }
+                    }),
+                    column![
+                        row![
+                            text(m.label).size(13).color(Color::WHITE),
+                            if is_recommended {
+                                Element::from(
+                                    container(text("Recommended").size(10).color(Color::WHITE))
+                                        .padding([2, 8])
+                                        .style(theme::glass_capsule),
+                                )
+                            } else {
+                                Space::new().width(0).into()
+                            },
+                            text(size_label).size(11).color(theme::TEXT_SECONDARY),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                        text(m.desc).size(11).color(theme::TEXT_MUTED),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    actions,
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .padding(12),
+            )
+            .width(Length::Fill)
+            .style(theme::inset_card)
+            .into()
+        };
+
+        let unused_inpaint: Vec<&InpaintModelInfo> = self
+            .inpaint_models
+            .iter()
+            .filter(|m| m.id != self.selected_inpaint_model && m.installed_path.is_some())
+            .collect();
+        let unused_inpaint_bytes: u64 = unused_inpaint.iter().map(|m| m.installed_bytes).sum();
+        let mut inpaint_header = row![
+            text("INPAINTING MODELS").size(10).color(theme::TEXT_MUTED),
+            Space::new().width(Length::Fill),
+        ]
+        .align_y(Alignment::Center);
+        if !unused_inpaint.is_empty() {
+            inpaint_header = inpaint_header.push(
+                button(
+                    text(format!(
+                        "Clean Unused ({})",
+                        format_bytes(unused_inpaint_bytes)
+                    ))
+                    .size(10),
+                )
+                .on_press(Message::CleanUnusedInpaintModels)
+                .padding([4, 9])
+                .style(theme::segment_button(false)),
+            );
+        }
+        inpaint_header = inpaint_header.push(
+            button(text("Refresh").size(10))
+                .on_press(Message::RefreshInpaintModels)
+                .padding([4, 9])
+                .style(theme::segment_button(false)),
+        );
+        let mut inpaint_col = column![
+            inpaint_header,
+            text("Neural models for the AI infill mode. The generated backfill plate is rendered only when AI mode is active.")
+                .size(11)
+                .color(theme::TEXT_SECONDARY),
+        ]
+        .spacing(8);
+        for m in &self.inpaint_models {
+            inpaint_col = inpaint_col.push(render_inpaint_row(m));
+        }
+
         let mut body = column![
             container(
                 column![
                     text("ENVIRONMENT").size(10).color(theme::TEXT_MUTED),
-                    info_kv("Python Runner", runner_status),
+                    info_kv("Depth Runner", runner_status),
+                    info_kv("Inpaint Runner", inpaint_runner_status),
                     info_kv("Hardware", self.hw_profile.label.clone()),
-                    info_kv("Auto-Recommended", self.hw_profile.recommended_model.to_string()),
-                    info_kv("Active Preset", self.selected_depth_model.clone()),
+                    info_kv("Auto-Recom. Depth", self.hw_profile.recommended_model.to_string()),
+                    info_kv("Active Depth", self.selected_depth_model.clone()),
+                    info_kv(
+                        "Active Inpaint",
+                        format!(
+                            "{} ({})",
+                            self.selected_inpaint_label(),
+                            self.selected_inpaint_model
+                        ),
+                    ),
                     info_kv("Cache Directory", cache_dir.to_string_lossy().into_owned()),
                     info_kv("Total Cached Size", total_sz),
                 ]
@@ -3691,12 +4177,12 @@ impl Pr2App {
             );
         }
 
-        body = body.push(models_col).push(
+        body = body.push(models_col).push(inpaint_col).push(
             container(
                 column![
                     text("LICENSE NOTICE").size(10).color(theme::TEXT_MUTED),
                     text(
-                        "pr² source code is licensed under MIT. Optional external Apple Depth Pro 2 weights are downloaded directly to your local torch cache and remain governed by Apple's Research-Only LICENSE_MODEL."
+                        "pr² source code is licensed under MIT. Optional external Apple Depth Pro 2 weights remain governed by Apple's Research-Only LICENSE_MODEL. Optional inpainting weights: LaMa (Apache-2.0) and MI-GAN (MIT); downloaded directly to your local cache."
                     )
                     .size(11)
                     .color(theme::TEXT_SECONDARY),
@@ -3860,16 +4346,16 @@ async fn query_daemon_status() -> Option<DaemonStatus> {
     serde_json::from_str(resp.trim()).ok()
 }
 
-fn find_depth_pro2_runner() -> Option<(PathBuf, PathBuf)> {
-    let mut script_candidates = vec![PathBuf::from("scripts/depth_pro2_export.py")];
+fn find_python_runner(script_rel: &str) -> Option<(PathBuf, PathBuf)> {
+    let mut script_candidates = vec![PathBuf::from(script_rel)];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(p) = exe.parent() {
-            script_candidates.push(p.join("scripts/depth_pro2_export.py"));
-            script_candidates.push(p.join("../../scripts/depth_pro2_export.py"));
-            script_candidates.push(p.join("../../../scripts/depth_pro2_export.py"));
+            script_candidates.push(p.join(script_rel));
+            script_candidates.push(p.join("../..").join(script_rel));
+            script_candidates.push(p.join("../../..").join(script_rel));
         }
     }
-    script_candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/depth_pro2_export.py"));
+    script_candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(script_rel));
     let script = script_candidates.into_iter().find(|p| p.is_file())?;
 
     let mut py_candidates = Vec::new();
@@ -3896,6 +4382,14 @@ fn find_depth_pro2_runner() -> Option<(PathBuf, PathBuf)> {
         .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }));
 
     Some((python, script))
+}
+
+fn find_depth_pro2_runner() -> Option<(PathBuf, PathBuf)> {
+    find_python_runner("scripts/depth_pro2_export.py")
+}
+
+fn find_inpaint_runner() -> Option<(PathBuf, PathBuf)> {
+    find_python_runner("scripts/inpaint_backfill.py")
 }
 
 async fn run_depth_pro2_job(
@@ -4033,10 +4527,86 @@ async fn run_depth_pro2_job(
             name: scene.name.clone(),
             layers: out_layers,
             estimated_fov_deg,
+            ai_backfill: None,
         },
         bg_paths,
         fg_paths,
     ))
+}
+
+async fn run_inpaint_job(
+    python: PathBuf,
+    script: PathBuf,
+    model_id: String,
+    layer: Arc<LayerAsset>,
+    job_dir: PathBuf,
+    progress_file: PathBuf,
+) -> anyhow::Result<LayerAsset> {
+    tokio::task::spawn_blocking({
+        let layer = Arc::clone(&layer);
+        let job_dir = job_dir.clone();
+        move || -> anyhow::Result<()> {
+            std::fs::create_dir_all(&job_dir)?;
+            let color =
+                image::RgbaImage::from_raw(layer.width, layer.height, layer.color_rgba.clone())
+                    .ok_or_else(|| anyhow::anyhow!("Invalid layer color buffer"))?;
+            color.save(job_dir.join("inpaint_color.png"))?;
+            let depth =
+                image::RgbaImage::from_raw(layer.width, layer.height, layer.depth_rg16.clone())
+                    .ok_or_else(|| anyhow::anyhow!("Invalid layer depth buffer"))?;
+            depth.save(job_dir.join("inpaint_depth.png"))?;
+            Ok(())
+        }
+    })
+    .await??;
+
+    let out_color = job_dir.join("ai_color.png");
+    let out_depth = job_dir.join("ai_depth.png");
+    let output = tokio::process::Command::new(&python)
+        .arg(&script)
+        .arg("--model")
+        .arg(&model_id)
+        .arg("--color")
+        .arg(job_dir.join("inpaint_color.png"))
+        .arg("--depth")
+        .arg(job_dir.join("inpaint_depth.png"))
+        .arg("--out-color")
+        .arg(&out_color)
+        .arg("--out-depth")
+        .arg(&out_depth)
+        .arg("--progress-file")
+        .arg(&progress_file)
+        .output()
+        .await?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: String = stderr
+            .lines()
+            .rev()
+            .take(3)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ");
+        anyhow::bail!(
+            "{}",
+            if tail.is_empty() {
+                "inpaint_backfill.py failed".into()
+            } else {
+                tail
+            }
+        );
+    }
+
+    let layer = load_layer_pair(
+        format!("AI Backfill ({model_id})"),
+        &out_color,
+        &out_depth,
+        DepthEncoding::KantaiRg16,
+        false,
+    )?;
+    Ok(layer)
 }
 
 fn main() -> iced::Result {
