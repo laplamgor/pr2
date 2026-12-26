@@ -63,7 +63,7 @@ pub fn prepare_smooth_mesh_depth(raw: &[f32], w: usize, h: usize) -> (Vec<f32>, 
 }
 
 #[inline]
-fn sample_bilinear(buf: &[f32], w: usize, h: usize, u: f32, v: f32) -> f32 {
+pub(crate) fn sample_bilinear(buf: &[f32], w: usize, h: usize, u: f32, v: f32) -> f32 {
     let fx = (u * (w - 1) as f32).clamp(0.0, (w - 1) as f32);
     let fy = (v * (h - 1) as f32).clamp(0.0, (h - 1) as f32);
     let x0 = fx.floor() as usize;
@@ -82,14 +82,14 @@ fn sample_bilinear(buf: &[f32], w: usize, h: usize, u: f32, v: f32) -> f32 {
 }
 
 #[inline]
-fn sample_cliff(mask: &[bool], w: usize, h: usize, u: f32, v: f32) -> bool {
+pub(crate) fn sample_cliff(mask: &[bool], w: usize, h: usize, u: f32, v: f32) -> bool {
     let px = ((u * (w - 1) as f32).round() as usize).min(w - 1);
     let py = ((v * (h - 1) as f32).round() as usize).min(h - 1);
     mask[py * w + px]
 }
 
 #[inline]
-fn quad_is_valid(
+pub(crate) fn quad_is_valid(
     d00: f32,
     d10: f32,
     d01: f32,

@@ -1055,10 +1055,13 @@ pub fn build_cliff_and_infill_splats(layer: &LayerAsset, infill: InfillMode) -> 
 
     let tex_aspect = w as f32 / h as f32;
     let world_per_px = 1.0 / h as f32;
-    let depth = if layer.has_real_depth {
-        snap_depth_edges(&layer.depth_f32, w, h)
+    let (depth, cliff_mask) = if layer.has_real_depth {
+        crate::mesh_builder::prepare_smooth_mesh_depth(&layer.depth_f32, w, h)
     } else {
-        layer.depth_f32.iter().map(|d| d.clamp(0.0, 1.0)).collect()
+        (
+            layer.depth_f32.iter().map(|d| d.clamp(0.0, 1.0)).collect(),
+            vec![false; w * h],
+        )
     };
 
     let mut ctx = BuildCtx {
@@ -1072,44 +1075,115 @@ pub fn build_cliff_and_infill_splats(layer: &LayerAsset, infill: InfillMode) -> 
         depth,
     };
 
-    // Emit crisp 1×1 real surfels only where a high-res quad was skipped for spanning a depth cliff.
+    // Emit crisp 1×1 real surfels for every subdivided mesh micro-quad that
+    // `build_surface_mesh` skipped because of a cliff. This must mirror the
+    // mesh builder's exact grid/bilinear/cliff-mask validity tests, otherwise
+    // narrow 4K silhouettes (edges that fall between coarse grid corners) leave
+    // uncovered holes in Mesh+GS mode.
     if layer.has_real_depth {
-        let gx = crate::mesh_builder::MESH_GRID_X.min(w - 1).max(1);
-        let gy = ((gx * h) / w)
-            .clamp(1, crate::mesh_builder::MESH_GRID_Y)
-            .min(h - 1);
-        let cell_w = (w as f32 / gx as f32).ceil() as usize;
-        let cell_h = (h as f32 / gy as f32).ceil() as usize;
-        let step = 1usize;
+        use crate::mesh_builder::{
+            MESH_CLIFF_DELTA, MESH_GRID_X, MESH_GRID_Y, quad_is_valid, sample_bilinear,
+            sample_cliff,
+        };
+        let gx = MESH_GRID_X.min(w - 1).max(1);
+        let gy = ((gx * h) / w).clamp(1, MESH_GRID_Y).min(h - 1);
+        let inv_gx = 1.0 / gx as f32;
+        let inv_gy = 1.0 / gy as f32;
+        let row_stride = gx + 1;
+        let mut grid_depths = vec![0.0f32; row_stride * (gy + 1)];
+        let mut grid_cliffs = vec![false; row_stride * (gy + 1)];
+        for iy in 0..=gy {
+            let v = iy as f32 * inv_gy;
+            for ix in 0..=gx {
+                let u = ix as f32 * inv_gx;
+                grid_depths[iy * row_stride + ix] = sample_bilinear(&ctx.depth, w, h, u, v);
+                grid_cliffs[iy * row_stride + ix] = sample_cliff(&cliff_mask, w, h, u, v);
+            }
+        }
+
+        let sub_delta = MESH_CLIFF_DELTA * 0.5;
+        let w_last = (w - 1) as f32;
+        let h_last = (h - 1) as f32;
 
         for iy in 0..gy {
-            let y0 = (iy * h) / gy;
-            let y1 = (y0 + cell_h + 1).min(h);
+            let v0 = iy as f32 * inv_gy;
+            let v1 = (iy + 1) as f32 * inv_gy;
+            let vm = 0.5 * (v0 + v1);
             for ix in 0..gx {
-                let x0 = (ix * w) / gx;
-                let x1 = (x0 + cell_w + 1).min(w);
+                let i00 = iy * row_stride + ix;
+                let i10 = i00 + 1;
+                let i01 = i00 + row_stride;
+                let i11 = i01 + 1;
 
-                let d00 = ctx.px_depth(x0.min(w - 1), y0.min(h - 1));
-                let d10 = ctx.px_depth((x1 - 1).min(w - 1), y0.min(h - 1));
-                let d01 = ctx.px_depth(x0.min(w - 1), (y1 - 1).min(h - 1));
-                let d11 = ctx.px_depth((x1 - 1).min(w - 1), (y1 - 1).min(h - 1));
-                let d_min = d00.min(d10).min(d01).min(d11);
-                let d_max = d00.max(d10).max(d01).max(d11);
-                if d_max - d_min <= crate::mesh_builder::MESH_CLIFF_DELTA {
+                let (d00, d10, d01, d11) = (
+                    grid_depths[i00],
+                    grid_depths[i10],
+                    grid_depths[i01],
+                    grid_depths[i11],
+                );
+                let (c00, c10, c01, c11) = (
+                    grid_cliffs[i00],
+                    grid_cliffs[i10],
+                    grid_cliffs[i01],
+                    grid_cliffs[i11],
+                );
+                if quad_is_valid(d00, d10, d01, d11, c00, c10, c01, c11, MESH_CLIFF_DELTA) {
                     continue;
                 }
 
-                for y in (y0..y1).step_by(step) {
-                    for x in (x0..x1).step_by(step) {
+                let u0 = ix as f32 * inv_gx;
+                let u1 = (ix + 1) as f32 * inv_gx;
+                let um = 0.5 * (u0 + u1);
+                let dm0 = sample_bilinear(&ctx.depth, w, h, um, v0);
+                let dm1 = sample_bilinear(&ctx.depth, w, h, um, v1);
+                let d0m = sample_bilinear(&ctx.depth, w, h, u0, vm);
+                let d1m = sample_bilinear(&ctx.depth, w, h, u1, vm);
+                let dmm = sample_bilinear(&ctx.depth, w, h, um, vm);
+                let cm0 = sample_cliff(&cliff_mask, w, h, um, v0);
+                let cm1 = sample_cliff(&cliff_mask, w, h, um, v1);
+                let c0m = sample_cliff(&cliff_mask, w, h, u0, vm);
+                let c1m = sample_cliff(&cliff_mask, w, h, u1, vm);
+                let cmm = sample_cliff(&cliff_mask, w, h, um, vm);
+
+                let ok0 = quad_is_valid(d00, dm0, d0m, dmm, c00, cm0, c0m, cmm, sub_delta);
+                let ok1 = quad_is_valid(dm0, d10, dmm, d1m, cm0, c10, cmm, c1m, sub_delta);
+                let ok2 = quad_is_valid(d0m, dmm, d01, dm1, c0m, cmm, c01, cm1, sub_delta);
+                let ok3 = quad_is_valid(dmm, d1m, dm1, d11, cmm, c1m, cm1, c11, sub_delta);
+                if ok0 && ok1 && ok2 && ok3 {
+                    continue;
+                }
+
+                // Cover only pixels in the skipped micro-quadrants; valid
+                // neighboring micro-quads stay crisp on the mesh.
+                let x0 = ((u0 * w_last).floor() as usize).min(w - 1);
+                let x1 = ((u1 * w_last).ceil() as usize).min(w - 1);
+                let y0 = ((v0 * h_last).floor() as usize).min(h - 1);
+                let y1 = ((v1 * h_last).ceil() as usize).min(h - 1);
+
+                for y in y0..=y1 {
+                    let pv = y as f32 / h_last.max(1.0);
+                    let bottom = pv >= vm;
+                    for x in x0..=x1 {
                         let c = ctx.px_rgba(x, y);
                         if c[3] < 8 {
+                            continue;
+                        }
+                        let pu = x as f32 / w_last.max(1.0);
+                        let right = pu >= um;
+                        let covered = match (right, bottom) {
+                            (false, false) => ok0,
+                            (true, false) => ok1,
+                            (false, true) => ok2,
+                            (true, true) => ok3,
+                        };
+                        if covered {
                             continue;
                         }
                         let d = ctx.px_depth(x, y);
                         ctx.emit_leaf(
                             x,
                             y,
-                            step,
+                            1,
                             c[0] as f32,
                             c[1] as f32,
                             c[2] as f32,
@@ -1212,6 +1286,50 @@ mod tests {
             splats.len()
         );
         assert!(splats.len() * size_of::<GaussianSplat>() <= 128 * 1024 * 1024);
+    }
+
+    #[test]
+    fn cliff_splats_cover_microquads_skipped_by_mesh_near_narrow_edges() {
+        // 1080p-like grid: 640x360 mesh cells span ~3 px. Place an anti-aliased
+        // foreground edge where a mesh vertex snaps to background while its 3×3
+        // cliff-mask window still sees foreground. The mesh skips the adjacent
+        // micro-quads (corner cliff flag), even though all coarse corner depths
+        // are equal; cliff splats must cover those skipped regions too.
+        let w = 1920usize;
+        let h = 1080usize;
+        let gx = crate::mesh_builder::MESH_GRID_X.min(w - 1).max(1);
+        let vertex_x = ((320.0 / gx as f32) * (w - 1) as f32).round() as usize;
+        let row = 540usize;
+        let mut rgba = vec![180u8; w * h * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let mut depth = vec![0.2f32; w * h];
+        let i = row * w + vertex_x;
+        depth[i] = 0.3; // snapped to 0.2 by prepare_smooth_mesh_depth
+        for x in (vertex_x + 1)..=(vertex_x + 2).min(w - 1) {
+            depth[row * w + x] = 0.9;
+        }
+        let layer = LayerAsset::from_raw("ThinEdge", w as u32, h as u32, rgba, depth, false);
+
+        let (_, indices) = crate::mesh_builder::build_surface_mesh(&layer);
+        assert!(!indices.is_empty(), "mesh should still cover smooth regions");
+
+        let cliff_splats = build_cliff_and_infill_splats(&layer, InfillMode::Off);
+        let covers_edge_row = cliff_splats.iter().any(|s| {
+            // Recover source-space near the synthetic edge; world x/y are
+            // normalized to aspect [-1..1], y up.
+            let wx = s.pos_alpha[0];
+            let wy = s.pos_alpha[1];
+            let sx = (wx / (w as f32 / h as f32) + 0.5) * w as f32;
+            let sy = (0.5 - wy) * h as f32;
+            (sx - vertex_x as f32).abs() <= 1.5 && (sy - row as f32).abs() <= 1.5
+        });
+        assert!(
+            covers_edge_row,
+            "skipped cliff micro-quads must emit covering surfels (got {} cliff splats)",
+            cliff_splats.len()
+        );
     }
 
     #[test]
