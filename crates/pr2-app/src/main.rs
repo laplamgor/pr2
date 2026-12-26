@@ -75,7 +75,6 @@ enum InspectorSection {
     Camera,
     Infill,
     Dof,
-    Power,
 }
 
 #[derive(Debug, Clone)]
@@ -118,7 +117,6 @@ enum Message {
     SetSplatScale(f32),
     SetBreathing(f32),
     SetMotionScale(f32),
-    SetTargetFps(u32),
     LoadDemoScene,
     PickSinglePair,
     ApplyToDesktop,
@@ -238,7 +236,6 @@ struct Pr2App {
     sec_camera: bool,
     sec_infill: bool,
     sec_dof: bool,
-    sec_power: bool,
     hud_visible: bool,
     info_open: bool,
     filters_open: bool,
@@ -520,7 +517,6 @@ impl Pr2App {
                 sec_camera: true,
                 sec_infill: true,
                 sec_dof: true,
-                sec_power: false,
                 hud_visible: true,
                 info_open: true,
                 filters_open: false,
@@ -866,7 +862,6 @@ impl Pr2App {
                     InspectorSection::Camera => self.sec_camera = !self.sec_camera,
                     InspectorSection::Infill => self.sec_infill = !self.sec_infill,
                     InspectorSection::Dof => self.sec_dof = !self.sec_dof,
-                    InspectorSection::Power => self.sec_power = !self.sec_power,
                 }
                 Task::none()
             }
@@ -1201,11 +1196,6 @@ impl Pr2App {
             }
             Message::SetMotionScale(v) => {
                 self.params.motion_scale = v.clamp(0.0, 2.0);
-                self.push_live_params();
-                Task::none()
-            }
-            Message::SetTargetFps(fps) => {
-                self.params.target_fps = fps;
                 self.push_live_params();
                 Task::none()
             }
@@ -2182,7 +2172,6 @@ impl Pr2App {
                 || self.params.breathing > 0.001
                 || !self.camera.is_settled(self.params.breathing)
                 || (self.target_focus - self.params.focus).abs() > 1e-4);
-        let uncapped_active = self.nav == NavPage::Studio && self.params.target_fps >= 9999;
 
         // Only forward raw CursorMoved events as iced Messages when dragging in
         // Free3D or when Wallpaper mode is idle (so the first move wakes frames()).
@@ -2192,8 +2181,7 @@ impl Pr2App {
             && self.drag_button.is_some())
             || (self.nav == NavPage::Studio
                 && self.params.camera_mode == CameraMode::Wallpaper
-                && !frames_active
-                && !uncapped_active);
+                && !frames_active);
         WANT_CURSOR_MSG.store(want_cursor, Ordering::Relaxed);
 
         let events = iced::event::listen_with(|event, status, _id| {
@@ -2235,11 +2223,8 @@ impl Pr2App {
         });
         let tick = if self.depth_pro2_running || self.inpaint_running || self.downloading_model.is_some() {
             iced::time::every(Duration::from_millis(80)).map(Message::Tick)
-        } else if uncapped_active {
-            iced::time::every(Duration::from_millis(1)).map(Message::Tick)
         } else if frames_active {
-            // Lock redraws directly to macOS DisplayLink / Metal VSync instead of
-            // an unsynchronized wall-clock timer that drifts and drops frames.
+            // Lock redraws directly to macOS DisplayLink / Metal VSync.
             iced::window::frames().map(Message::Tick)
         } else {
             Subscription::none()
@@ -2726,16 +2711,12 @@ impl Pr2App {
             );
         }
 
-        let is_uncapped = self.params.target_fps >= 9999;
-        let is_idle = !is_uncapped
-            && (self.params.camera_mode == CameraMode::Original2D
-                || (self.params.camera_mode == CameraMode::Wallpaper
-                    && self.camera.is_settled(self.params.breathing)
-                    && (self.target_focus - self.params.focus).abs() <= 1e-4));
+        let is_idle = self.params.camera_mode == CameraMode::Original2D
+            || (self.params.camera_mode == CameraMode::Wallpaper
+                && self.camera.is_settled(self.params.breathing)
+                && (self.target_focus - self.params.focus).abs() <= 1e-4);
         let fps_label = if is_idle {
             "Idle · 0 FPS".to_string()
-        } else if is_uncapped {
-            format!("{:.0} FPS (Max)", self.measured_fps)
         } else {
             format!("{:.0} FPS", self.measured_fps)
         };
@@ -2860,6 +2841,15 @@ impl Pr2App {
             0.02,
             Message::SetBreathing,
         ));
+        camera_body = camera_body.push(
+            text("Warning: continuously renders even when idle, increasing GPU power usage and battery drain (0.00 = 0% idle GPU).")
+                .size(10)
+                .color(if self.params.breathing > 0.001 {
+                    Color::from_rgb(0.98, 0.72, 0.32)
+                } else {
+                    theme::TEXT_MUTED
+                }),
+        );
 
         let infill_body = column![
             text("Disocclusion Infill").size(10).color(theme::TEXT_MUTED),
@@ -2947,24 +2937,6 @@ impl Pr2App {
         ]
         .spacing(10);
 
-        let power_body = column![
-            row![
-                seg_pill("Auto", self.params.target_fps == 0, Message::SetTargetFps(0)),
-                seg_pill("30", self.params.target_fps == 30, Message::SetTargetFps(30)),
-                seg_pill("60", self.params.target_fps == 60, Message::SetTargetFps(60)),
-                seg_pill("120", self.params.target_fps == 120, Message::SetTargetFps(120)),
-                seg_pill("Max", self.params.target_fps >= 9999, Message::SetTargetFps(9999)),
-            ]
-            .spacing(3),
-            text(format!(
-                "Auto = hardware max ({} Hz) · Max = uncapped · Breathing 0 = 0% idle GPU",
-                pr2_platform::primary_refresh_rate_hz()
-            ))
-            .size(10)
-            .color(theme::TEXT_MUTED),
-        ]
-        .spacing(8);
-
         let content = scrollable(
             column![
                 text("ADJUST").size(10).color(theme::TEXT_MUTED),
@@ -2972,7 +2944,6 @@ impl Pr2App {
                 collapsible_section("3D & CAMERA", self.sec_camera, InspectorSection::Camera, camera_body.into()),
                 collapsible_section("RENDERING & INFILL", self.sec_infill, InspectorSection::Infill, infill_body.into()),
                 collapsible_section("SCREEN-SPACE DOF", self.sec_dof, InspectorSection::Dof, dof_body.into()),
-                collapsible_section("POWER & FPS", self.sec_power, InspectorSection::Power, power_body.into()),
                 container(Space::new().height(1)).width(Length::Fill).style(theme::hairline),
                 text(&self.status_toast).size(11).color(theme::TEXT_SECONDARY),
                 text("Keys: 1-3 Tech · P Persp/Ortho · V Mode · R Reset").size(10).color(theme::TEXT_MUTED),
@@ -3572,12 +3543,11 @@ impl Pr2App {
                             .spacing(8)
                             .align_y(Alignment::Center),
                             text(format!(
-                                "{} · {} · {} · Strength {:.3} · {} FPS",
+                                "{} · {} · {} · Strength {:.3}",
                                 format_age(item.applied_at, now),
                                 item.params.tech.label(),
                                 item.params.projection.short_label(),
                                 item.params.strength,
-                                item.params.target_fps,
                             ))
                             .size(11)
                             .color(theme::TEXT_SECONDARY),

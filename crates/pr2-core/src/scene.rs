@@ -312,7 +312,7 @@ impl Default for RenderParams {
             fov_deg: 38.0,
             dof_strength: 0.35,
             ss_dof: false,
-            breathing: 0.15,
+            breathing: 0.0,
             motion_scale: 1.0,
             target_fps: 0,
         }
