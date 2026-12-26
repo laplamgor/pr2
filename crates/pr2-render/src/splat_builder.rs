@@ -361,12 +361,18 @@ impl<'a> BuildCtx<'a> {
         });
     }
 
+    fn infill_scale(&self) -> f32 {
+        (self.h as f32 / 900.0).max(1.0)
+    }
+
     /// Multi-scale 4-level Push-Pull Gaussian pyramid background diffusion inpainting (`InfillMode::Diffusion`).
     /// Strictly samples valid background pixels and propagates smooth color + far depth
     /// into regions occluded behind foreground silhouettes.
     fn emit_diffusion_inpaint(&mut self) {
-        let gw = (self.w / 4).max(8);
-        let gh = (self.h / 4).max(8);
+        let scale = self.infill_scale();
+        let grid_div = (4.0 * scale).round().max(4.0) as usize;
+        let gw = (self.w / grid_div).max(8);
+        let gh = (self.h / grid_div).max(8);
         let n = gw * gh;
 
         // Sample depth & color into quarter-res grid.
@@ -527,7 +533,16 @@ impl<'a> BuildCtx<'a> {
                 let fx = (gx as f32 + 0.5) * step_x;
                 let fy = (gy as f32 + 0.5) * step_y;
                 let fill_d = (v[3] - 0.02).clamp(0.0, 0.96);
-                self.emit_fill_splat(fx, fy, v[0], v[1], v[2], fill_d, 11.5, 16.0);
+                self.emit_fill_splat(
+                    fx,
+                    fy,
+                    v[0],
+                    v[1],
+                    v[2],
+                    fill_d,
+                    11.5 * scale,
+                    16.0 * scale,
+                );
             }
         }
     }
@@ -536,8 +551,10 @@ impl<'a> BuildCtx<'a> {
     /// Propagates color + far depth inward from valid background edges in 6 concentric rings
     /// weighted by inverse distance & depth similarity to preserve straight structures (railings/trunks).
     fn emit_telea_inpaint(&mut self) {
-        let gw = (self.w / 4).max(8);
-        let gh = (self.h / 4).max(8);
+        let scale = self.infill_scale();
+        let grid_div = (4.0 * scale).round().max(4.0) as usize;
+        let gw = (self.w / grid_div).max(8);
+        let gh = (self.h / grid_div).max(8);
         let n = gw * gh;
 
         let mut depth_grid = vec![0.0f32; n];
@@ -675,7 +692,16 @@ impl<'a> BuildCtx<'a> {
                 let fy = (gy as f32 + 0.5) * step_y;
                 let fill_d = (depth_grid[idx] - 0.022).clamp(0.0, 0.96);
                 let c = color_grid[idx];
-                self.emit_fill_splat(fx, fy, c[0], c[1], c[2], fill_d, 10.5, 16.0);
+                self.emit_fill_splat(
+                    fx,
+                    fy,
+                    c[0],
+                    c[1],
+                    c[2],
+                    fill_d,
+                    10.5 * scale,
+                    16.0 * scale,
+                );
             }
         }
     }
@@ -683,7 +709,9 @@ impl<'a> BuildCtx<'a> {
     /// Cinematic dream-blur atmospheric bokeh infill (`InfillMode::DreamBlur`).
     fn emit_dream_blur_inpaint(&mut self) {
         self.emit_diffusion_inpaint();
-        let block = 24usize;
+        let scale = self.infill_scale();
+        let block = (24.0 * scale).round().max(24.0) as usize;
+        let inner_step = (2.0 * scale).round().max(2.0) as usize;
         for y0 in (0..self.h).step_by(block) {
             let y_end = (y0 + block).min(self.h);
             for x0 in (0..self.w).step_by(block) {
@@ -693,16 +721,16 @@ impl<'a> BuildCtx<'a> {
                 let mut sg = 0.0f32;
                 let mut sb = 0.0f32;
                 let mut cnt = 0.0f32;
-                for y in (y0..y_end).step_by(2) {
-                    for x in (x0..x_end).step_by(2) {
+                for y in (y0..y_end).step_by(inner_step) {
+                    for x in (x0..x_end).step_by(inner_step) {
                         let c = self.px_rgba(x, y);
                         if c[3] >= 8 {
                             d_min = d_min.min(self.px_depth(x, y));
                         }
                     }
                 }
-                for y in (y0..y_end).step_by(2) {
-                    for x in (x0..x_end).step_by(2) {
+                for y in (y0..y_end).step_by(inner_step) {
+                    for x in (x0..x_end).step_by(inner_step) {
                         let c = self.px_rgba(x, y);
                         if c[3] >= 8 && self.px_depth(x, y) <= d_min + 0.05 {
                             sr += c[0] as f32;
@@ -723,17 +751,19 @@ impl<'a> BuildCtx<'a> {
                         srgb_to_linear_f(sg / cnt),
                         srgb_to_linear_f(sb / cnt),
                         fill_d,
-                        25.0,
-                        24.0,
+                        25.0 * scale,
+                        24.0 * scale,
                     );
                 }
             }
         }
     }
 
-    /// Coarse 16×16 far-depth connecting underlay + subtle outer border skirt.
+    /// Coarse far-depth connecting underlay + subtle outer border skirt (resolution-independent).
     fn emit_far_underlay(&mut self) {
-        let block = 16usize;
+        let scale = self.infill_scale();
+        let block = (16.0 * scale).round().max(16.0) as usize;
+        let inner_step = scale.round().max(1.0) as usize;
         for y0 in (0..self.h).step_by(block) {
             let y_end = (y0 + block).min(self.h);
             for x0 in (0..self.w).step_by(block) {
@@ -741,8 +771,8 @@ impl<'a> BuildCtx<'a> {
 
                 let mut d_min = 1.0f32;
                 let mut found = false;
-                for y in y0..y_end {
-                    for x in x0..x_end {
+                for y in (y0..y_end).step_by(inner_step) {
+                    for x in (x0..x_end).step_by(inner_step) {
                         if self.px_rgba(x, y)[3] >= 8 {
                             let d = self.px_depth(x, y);
                             if d < d_min {
@@ -760,8 +790,8 @@ impl<'a> BuildCtx<'a> {
                 let mut sg = 0.0f32;
                 let mut sb = 0.0f32;
                 let mut cnt = 0.0f32;
-                for y in y0..y_end {
-                    for x in x0..x_end {
+                for y in (y0..y_end).step_by(inner_step) {
+                    for x in (x0..x_end).step_by(inner_step) {
                         let c = self.px_rgba(x, y);
                         if c[3] >= 8 && self.px_depth(x, y) <= d_min + 0.03 {
                             sr += c[0] as f32;
@@ -785,14 +815,14 @@ impl<'a> BuildCtx<'a> {
                     srgb_to_linear_f(sg / cnt),
                     srgb_to_linear_f(sb / cnt),
                     fill_depth,
-                    16.0,
-                    24.0,
+                    16.0 * scale,
+                    24.0 * scale,
                 );
             }
         }
 
         // Subtle outer border skirt so edge parallax pulls matching color instead of black.
-        let step = 12usize;
+        let step = (12.0 * scale).round().max(12.0) as usize;
         let w_last = self.w - 1;
         let h_last = self.h - 1;
         for x in (0..self.w).step_by(step) {
@@ -807,8 +837,8 @@ impl<'a> BuildCtx<'a> {
                         srgb_to_linear_u8(c[1]),
                         srgb_to_linear_u8(c[2]),
                         d,
-                        18.0,
-                        24.0,
+                        18.0 * scale,
+                        24.0 * scale,
                     );
                 }
             }
@@ -825,8 +855,8 @@ impl<'a> BuildCtx<'a> {
                         srgb_to_linear_u8(c[1]),
                         srgb_to_linear_u8(c[2]),
                         d,
-                        18.0,
-                        24.0,
+                        18.0 * scale,
+                        24.0 * scale,
                     );
                 }
             }
@@ -1182,5 +1212,35 @@ mod tests {
             splats.len()
         );
         assert!(splats.len() * size_of::<GaussianSplat>() <= 128 * 1024 * 1024);
+    }
+
+    #[test]
+    fn infill_world_radius_is_resolution_independent() {
+        let make_step_layer = |w: u32, h: u32| {
+            let rgba = vec![180u8; (w * h * 4) as usize];
+            let mut depth = Vec::with_capacity((w * h) as usize);
+            for _y in 0..h {
+                for x in 0..w {
+                    depth.push(if x < w / 2 { 0.2 } else { 0.9 });
+                }
+            }
+            LayerAsset::from_raw("Step", w, h, rgba, depth, false)
+        };
+        let lo = make_step_layer(1600, 900);
+        let hi = make_step_layer(3200, 1800);
+        let max_fill_r = |layer: &LayerAsset| {
+            build_cliff_and_infill_splats(layer, InfillMode::Diffusion)
+                .into_iter()
+                .filter(|s| s.color_flags[3] > 0.5)
+                .map(|s| s.u_axis_depth[0])
+                .fold(0.0f32, f32::max)
+        };
+        let r_lo = max_fill_r(&lo);
+        let r_hi = max_fill_r(&hi);
+        assert!(r_lo > 0.0 && r_hi > 0.0);
+        assert!(
+            (r_lo - r_hi).abs() < 1e-4,
+            "infill world radius should stay constant across resolutions: {r_lo} vs {r_hi}"
+        );
     }
 }

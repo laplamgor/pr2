@@ -280,25 +280,16 @@ pub fn build_camera_matrices(
             let max_yaw = (0.09 + strength * 1.2).clamp(0.04, 0.28);
             let max_pitch = max_yaw * (canvas_aspect.min(1.0) / canvas_aspect.max(1.0)).max(0.55);
 
-            // 3D pivot point corresponding to the user's clicked (u, v, focus).
+            // 3D pivot stays pinned on the neutral mid-plane (z = 0) so adjusting
+            // the Focus Plane (SS DoF) never shifts camera Z or zoom.
             let wx = (pivot_uv[0].clamp(0.0, 1.0) - 0.5) * tex_aspect;
             let wy = 0.5 - pivot_uv[1].clamp(0.0, 1.0);
-            let pivot = match projection {
-                ProjectionMode::Perspective => {
-                    let r = perspective_ray_scale(focus, strength);
-                    [wx * r, wy * r, base_dist * (1.0 - r)]
-                }
-                ProjectionMode::Orthographic => {
-                    [wx, wy, (focus.clamp(0.0, 1.0) - 0.5) * strength * 14.0]
-                }
-            };
+            let pivot = [wx, wy, 0.0];
+            let _ = focus;
 
-            // Scale angular range by inverse orbit radius so far pivots don't whip foreground.
-            let orbit_dist = (base_dist - pivot[2]).max(0.25 * base_dist);
-            let dist_comp = (base_dist / orbit_dist).clamp(0.28, 1.4);
             // Inverted X & Y parallax: moving cursor left tilts camera right to peek around objects.
-            let yaw = -parallax_offset[0] * max_yaw * dist_comp;
-            let pitch = -parallax_offset[1] * max_pitch * dist_comp;
+            let yaw = -parallax_offset[0] * max_yaw;
+            let pitch = -parallax_offset[1] * max_pitch;
             let (sy, cy) = yaw.sin_cos();
             let (sp, cp) = pitch.sin_cos();
 
@@ -308,7 +299,7 @@ pub fn build_camera_matrices(
             let up = [sy * sp, cp, cy * sp];
             let back = [sy * cp, -sp, cy * cp];
 
-            let off0 = [-pivot[0], -pivot[1], base_dist - pivot[2]];
+            let off0 = [-pivot[0], -pivot[1], base_dist];
             let excess_x = (tex_aspect * 0.5 - half_w).max(0.0);
             let excess_y = (0.5 - half_h).max(0.0);
             let pan_x = (parallax_offset[0] * 0.65).clamp(-0.85, 0.85) * excess_x;
@@ -334,6 +325,11 @@ pub fn build_camera_matrices(
             let oh = half_h * dist_scale;
             let ow = oh * canvas_aspect;
             (eye, v, oh, ow)
+        }
+        CameraMode::Original2D => {
+            let eye = [0.0, 0.0, base_dist];
+            let v = mat4_look_at_rh(eye, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+            (eye, v, half_h, half_w)
         }
     };
 
@@ -538,9 +534,8 @@ mod tests {
         let wx = (pivot_uv[0] - 0.5) * tex_aspect;
         let wy = 0.5 - pivot_uv[1];
 
-        // 1. Orthographic: arbitrary depth pivot (focus = 0.2) stays strictly pinned.
-        let focus_o = 0.2;
-        let pivot_o = [wx, wy, (focus_o - 0.5) * strength * 14.0];
+        // 1. Orthographic: mid-plane pivot stays strictly pinned.
+        let pivot_o = [wx, wy, 0.0];
         let o0 = build_camera_matrices(
             CameraMode::Wallpaper,
             ProjectionMode::Orthographic,
@@ -551,7 +546,7 @@ mod tests {
             1.0,
             38.0,
             strength,
-            focus_o,
+            0.2,
             pivot_uv,
         );
         let o1 = build_camera_matrices(
@@ -564,7 +559,7 @@ mod tests {
             1.0,
             38.0,
             strength,
-            focus_o,
+            0.2,
             pivot_uv,
         );
         let (ox0, oy0) = project(o0.view_proj, pivot_o);
@@ -737,5 +732,41 @@ mod tests {
         let (mox, moy) = orbit_xy([1.0, -1.0], matched.base_dist);
         assert!((matched.eye_pos[0] - mox).abs() < 1e-6);
         assert!((matched.eye_pos[1] - moy).abs() < 1e-6);
+    }
+
+    #[test]
+    fn focus_plane_does_not_move_camera() {
+        let fc = FreeCamera::default();
+        for proj in [ProjectionMode::Perspective, ProjectionMode::Orthographic] {
+            let m_near = build_camera_matrices(
+                CameraMode::Wallpaper,
+                proj,
+                [0.4, -0.3],
+                &fc,
+                16.0 / 9.0,
+                16.0 / 9.0,
+                1.0,
+                38.0,
+                0.06,
+                0.1,
+                [0.3, 0.7],
+            );
+            let m_far = build_camera_matrices(
+                CameraMode::Wallpaper,
+                proj,
+                [0.4, -0.3],
+                &fc,
+                16.0 / 9.0,
+                16.0 / 9.0,
+                1.0,
+                38.0,
+                0.06,
+                0.9,
+                [0.3, 0.7],
+            );
+            assert_eq!(m_near.eye_pos, m_far.eye_pos, "proj={proj:?}");
+            assert_eq!(m_near.base_dist, m_far.base_dist, "proj={proj:?}");
+            assert_eq!(m_near.view_proj, m_far.view_proj, "proj={proj:?}");
+        }
     }
 }

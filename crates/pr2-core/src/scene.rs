@@ -126,6 +126,8 @@ pub enum CameraMode {
     Wallpaper,
     /// Free 3D viewer: drag to orbit, right/shift-drag to pan, scroll to zoom, WASD/QE to fly.
     Free3D,
+    /// Flat original 2D image with zero parallax, depth displacement, or DoF.
+    Original2D,
 }
 
 /// Background disocclusion infill strategy for occluded regions revealed by camera tilt.

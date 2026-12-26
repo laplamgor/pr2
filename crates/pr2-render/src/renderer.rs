@@ -811,6 +811,15 @@ impl Pr2Renderer {
         let canvas_size = [target_size.0.max(1) as f32, target_size.1.max(1) as f32];
         let canvas_aspect = canvas_size[0] / canvas_size[1];
 
+        let is_original_2d = params.camera_mode == CameraMode::Original2D;
+        let eff_strength = if is_original_2d { 0.0 } else { params.strength };
+        let eff_display_mode = if is_original_2d {
+            0
+        } else {
+            params.display_mode.as_u32()
+        };
+        let eff_ss_dof = u32::from(params.ss_dof && !is_original_2d);
+
         let mut last_base_dist = 2.0f32;
         for layer in &self.layers {
             let tex_aspect = layer.tex_size[0] / layer.tex_size[1].max(1.0);
@@ -823,7 +832,7 @@ impl Pr2Renderer {
                 tex_aspect,
                 params.zoom,
                 params.fov_deg,
-                params.strength,
+                eff_strength,
                 params.focus,
                 params.pivot_uv,
             );
@@ -839,12 +848,12 @@ impl Pr2Renderer {
                 ],
                 canvas_size,
                 tex_size: layer.tex_size,
-                strength: params.strength,
+                strength: eff_strength,
                 focus: params.focus,
                 splat_scale: params.splat_scale,
                 dof_strength: params.dof_strength,
                 tech: params.tech.as_u32(),
-                display_mode: params.display_mode.as_u32(),
+                display_mode: eff_display_mode,
                 depth_bias: 0.014,
                 is_ortho: u32::from(params.projection == ProjectionMode::Orthographic),
             };
@@ -853,13 +862,13 @@ impl Pr2Renderer {
 
         let is_ortho = params.projection == ProjectionMode::Orthographic;
         let focus_view_z = if is_ortho {
-            (last_base_dist - (params.focus - 0.5) * params.strength * 14.0).max(0.2)
+            (last_base_dist - (params.focus - 0.5) * eff_strength * 14.0).max(0.2)
         } else {
-            (last_base_dist * perspective_ray_scale(params.focus, params.strength)).max(0.2)
+            (last_base_dist * perspective_ray_scale(params.focus, eff_strength)).max(0.2)
         };
         let resolve_u = ResolveUniforms {
             encode_srgb: self.encode_srgb,
-            ss_dof: u32::from(params.ss_dof),
+            ss_dof: eff_ss_dof,
             is_ortho: u32::from(is_ortho),
             _pad0: 0,
             focus_view_z,

@@ -189,6 +189,7 @@ struct Pr2App {
     bg_paths: Option<(PathBuf, PathBuf)>,
     fg_paths: Option<(PathBuf, PathBuf)>,
     params: RenderParams,
+    target_focus: f32,
     camera: ParallaxCamera,
     free_cam: FreeCamera,
     drag_button: Option<iced::mouse::Button>,
@@ -427,6 +428,7 @@ impl Pr2App {
                 bg_paths,
                 fg_paths,
                 params: RenderParams::default(),
+                target_focus: RenderParams::default().focus,
                 camera: ParallaxCamera::default(),
                 free_cam: FreeCamera::default(),
                 drag_button: None,
@@ -706,7 +708,9 @@ impl Pr2App {
                 if self.nav == NavPage::Studio && !self.depth_pro2_running {
                     if self.params.camera_mode == CameraMode::Free3D {
                         self.drag_button = Some(btn);
-                    } else if btn == iced::mouse::Button::Left {
+                    } else if self.params.camera_mode == CameraMode::Wallpaper
+                        && btn == iced::mouse::Button::Left
+                    {
                         if let Some(pt) = self.last_cursor {
                             let (win_w, win_h) = (self.win_size.0.max(1.0), self.win_size.1.max(1.0));
                             let canvas_aspect = win_w / win_h;
@@ -726,7 +730,7 @@ impl Pr2App {
                             };
                             self.params.pivot_uv = [u.clamp(0.02, 0.98), v.clamp(0.02, 0.98)];
                             if let Some(d) = self.scene.sample_depth_at_uv(u, v) {
-                                self.params.focus = d;
+                                self.target_focus = d;
                             }
                             self.push_live_params();
                         }
@@ -776,6 +780,16 @@ impl Pr2App {
                         }
                     } else {
                         self.camera.step(dt, self.params.breathing);
+                    }
+                    let df = self.target_focus - self.params.focus;
+                    if df.abs() > 1e-4 {
+                        if df.abs() <= 5e-4 {
+                            self.params.focus = self.target_focus;
+                        } else {
+                            let alpha = 1.0 - (-10.0 * dt).exp();
+                            self.params.focus += df * alpha;
+                        }
+                        self.push_live_params();
                     }
                     let elapsed = now.duration_since(self.fps_sample_at).as_secs_f32();
                     if elapsed >= 0.35 {
@@ -867,7 +881,8 @@ impl Pr2App {
             Message::ToggleCameraMode => {
                 self.params.camera_mode = match self.params.camera_mode {
                     CameraMode::Wallpaper => CameraMode::Free3D,
-                    CameraMode::Free3D => CameraMode::Wallpaper,
+                    CameraMode::Free3D => CameraMode::Original2D,
+                    CameraMode::Original2D => CameraMode::Wallpaper,
                 };
                 self.drag_button = None;
                 self.held_keys.clear();
@@ -885,7 +900,7 @@ impl Pr2App {
             }
             Message::ResetPivot => {
                 self.params.pivot_uv = [0.5, 0.5];
-                self.params.focus = 0.5;
+                self.target_focus = 0.5;
                 self.push_live_params();
                 Task::none()
             }
@@ -910,6 +925,7 @@ impl Pr2App {
             }
             Message::SetFocus(v) => {
                 self.params.focus = v;
+                self.target_focus = v;
                 self.push_live_params();
                 Task::none()
             }
@@ -1452,6 +1468,7 @@ impl Pr2App {
                 self.fg_paths = item.fg_color.zip(item.fg_depth);
                 self.depth_error = None;
                 self.params = item.params;
+                self.target_focus = item.params.focus;
                 if apply_desktop {
                     return self.apply_current_scene_to_desktop();
                 } else {
@@ -1777,9 +1794,11 @@ impl Pr2App {
         } else if self.nav == NavPage::Studio && self.params.target_fps >= 9999 {
             iced::time::every(Duration::from_millis(1)).map(Message::Tick)
         } else if self.nav == NavPage::Studio
-            && (self.params.camera_mode == CameraMode::Free3D && !self.held_keys.is_empty()
+            && self.params.camera_mode != CameraMode::Original2D
+            && ((self.params.camera_mode == CameraMode::Free3D && !self.held_keys.is_empty())
                 || self.params.breathing > 0.001
-                || !self.camera.is_settled(self.params.breathing))
+                || !self.camera.is_settled(self.params.breathing)
+                || (self.target_focus - self.params.focus).abs() > 1e-4)
         {
             let hz = pr2_platform::primary_refresh_rate_hz().max(60);
             let frame_ms = (1000 / hz).max(4) as u64;
@@ -2046,6 +2065,7 @@ impl Pr2App {
             row![
                 seg_pill("Wallpaper", self.params.camera_mode == CameraMode::Wallpaper, Message::SetCameraMode(CameraMode::Wallpaper)),
                 seg_pill("Free 3D", self.params.camera_mode == CameraMode::Free3D, Message::SetCameraMode(CameraMode::Free3D)),
+                seg_pill("2D", self.params.camera_mode == CameraMode::Original2D, Message::SetCameraMode(CameraMode::Original2D)),
             ]
             .spacing(2),
         )
@@ -2256,8 +2276,10 @@ impl Pr2App {
 
         let is_uncapped = self.params.target_fps >= 9999;
         let is_idle = !is_uncapped
-            && self.params.camera_mode == CameraMode::Wallpaper
-            && self.camera.is_settled(self.params.breathing);
+            && (self.params.camera_mode == CameraMode::Original2D
+                || (self.params.camera_mode == CameraMode::Wallpaper
+                    && self.camera.is_settled(self.params.breathing)
+                    && (self.target_focus - self.params.focus).abs() <= 1e-4));
         let fps_label = if is_idle {
             "Idle · 0 FPS".to_string()
         } else if is_uncapped {
@@ -2296,7 +2318,6 @@ impl Pr2App {
                     column![
                         text("3D PROJECTION").size(10).color(theme::TEXT_SECONDARY),
                         thin_slider("Parallax Depth", format!("{:.3}", self.params.strength), 0.0..=0.12, self.params.strength, 0.002, Message::SetStrength),
-                        thin_slider("Focus Plane", format!("{:.2}", self.params.focus), 0.0..=1.0, self.params.focus, 0.01, Message::SetFocus),
                         {
                             let is_custom_pivot = (self.params.pivot_uv[0] - 0.5).abs() > 0.005
                                 || (self.params.pivot_uv[1] - 0.5).abs() > 0.005;
@@ -2384,6 +2405,8 @@ impl Pr2App {
                             Space::new().height(0).into()
                         },
                         tip_pill("SS DoF", self.params.ss_dof, Message::ToggleSsDof, "Screen-Space Depth of Field using the hardware depth buffer."),
+                        thin_slider("Focus Plane", format!("{:.2}", self.params.focus), 0.0..=1.0, self.params.focus, 0.01, Message::SetFocus),
+                        text("Click image to smoothly rack focus").size(10).color(theme::TEXT_MUTED),
                         thin_slider("SS DoF Blur", format!("{:.2}", self.params.dof_strength), 0.0..=1.2, self.params.dof_strength, 0.02, Message::SetDofStrength),
                         thin_slider("Idle Breathing", format!("{:.2}", self.params.breathing), 0.0..=1.0, self.params.breathing, 0.02, Message::SetBreathing),
                     ]
