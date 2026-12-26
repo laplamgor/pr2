@@ -268,6 +268,9 @@ pub struct RenderParams {
     pub ss_dof: bool,
     /// Gentle idle camera breathing amplitude (0.0 disables continuous render -> 0% idle GPU).
     pub breathing: f32,
+    /// Multiplier for how strongly cursor motion tilts/pans the camera (`0.0 ..= 2.0`).
+    #[serde(default = "default_motion_scale")]
+    pub motion_scale: f32,
     /// Target frame cap when actively animating (`0` = hardware max refresh rate).
     pub target_fps: u32,
 }
@@ -282,6 +285,10 @@ fn default_fov_deg() -> f32 {
 
 fn default_dof_strength() -> f32 {
     0.35
+}
+
+fn default_motion_scale() -> f32 {
+    1.0
 }
 
 impl Default for RenderParams {
@@ -301,6 +308,7 @@ impl Default for RenderParams {
             dof_strength: 0.35,
             ss_dof: false,
             breathing: 0.15,
+            motion_scale: 1.0,
             target_fps: 0,
         }
     }

@@ -232,11 +232,7 @@ pub fn card_button(_theme: &Theme, status: button::Status) -> button::Style {
         text_color: TEXT_PRIMARY,
         border: Border {
             color: border_col,
-            width: if matches!(status, button::Status::Hovered) {
-                2.0
-            } else {
-                1.0
-            },
+            width: 2.0,
             radius: 8.0.into(),
         },
         ..Default::default()

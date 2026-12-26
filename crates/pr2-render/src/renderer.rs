@@ -820,13 +820,15 @@ impl Pr2Renderer {
         };
         let eff_ss_dof = u32::from(params.ss_dof && !is_original_2d);
 
+        let motion_scale = params.motion_scale.clamp(0.0, 2.0);
+        let scaled_offset = [offset[0] * motion_scale, offset[1] * motion_scale];
         let mut last_base_dist = 2.0f32;
         for layer in &self.layers {
             let tex_aspect = layer.tex_size[0] / layer.tex_size[1].max(1.0);
             let mats = build_camera_matrices(
                 params.camera_mode,
                 params.projection,
-                offset,
+                scaled_offset,
                 free_cam,
                 canvas_aspect,
                 tex_aspect,

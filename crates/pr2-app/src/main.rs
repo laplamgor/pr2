@@ -1,4 +1,5 @@
 mod depth_manager;
+mod icons;
 mod preview;
 mod theme;
 
@@ -41,11 +42,21 @@ enum NavPage {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InspectorSection {
+    Scene,
+    Camera,
+    Infill,
+    Dof,
+    Power,
+}
+
 #[derive(Debug, Clone)]
 enum Message {
     Navigate(NavPage),
     ToggleSidebar,
     ToggleInspector,
+    ToggleInspectorSection(InspectorSection),
     ToggleHud,
     ToggleInfoPanel,
     ToggleFilters,
@@ -79,6 +90,7 @@ enum Message {
     ToggleSsDof,
     SetSplatScale(f32),
     SetBreathing(f32),
+    SetMotionScale(f32),
     SetTargetFps(u32),
     LoadDemoScene,
     PickSinglePair,
@@ -176,6 +188,11 @@ struct Pr2App {
     nav: NavPage,
     sidebar_open: bool,
     inspector_open: bool,
+    sec_scene: bool,
+    sec_camera: bool,
+    sec_infill: bool,
+    sec_dof: bool,
+    sec_power: bool,
     hud_visible: bool,
     info_open: bool,
     filters_open: bool,
@@ -186,6 +203,7 @@ struct Pr2App {
     // 3D Studio
     scene: Arc<SceneAsset>,
     scene_version: u64,
+    studio_2d_handle: Option<img::Handle>,
     bg_paths: Option<(PathBuf, PathBuf)>,
     fg_paths: Option<(PathBuf, PathBuf)>,
     params: RenderParams,
@@ -401,6 +419,10 @@ impl Pr2App {
         let default_model = hw_profile.recommended_model.to_string();
 
         let scene = Arc::new(build_demo_scene());
+        let studio_2d_handle = scene
+            .layers
+            .first()
+            .map(|l| img::Handle::from_rgba(l.width, l.height, l.color_rgba.clone()));
         let (bg_paths, fg_paths) = default_demo_paths();
         let summary = format!(
             "{} · {} layers · {}×{}",
@@ -417,6 +439,11 @@ impl Pr2App {
                 nav: NavPage::Studio,
                 sidebar_open: true,
                 inspector_open: true,
+                sec_scene: true,
+                sec_camera: true,
+                sec_infill: true,
+                sec_dof: true,
+                sec_power: false,
                 hud_visible: true,
                 info_open: true,
                 filters_open: false,
@@ -425,6 +452,7 @@ impl Pr2App {
                 win_size: (1360.0, 820.0),
                 scene,
                 scene_version: 1,
+                studio_2d_handle,
                 bg_paths,
                 fg_paths,
                 params: RenderParams::default(),
@@ -480,6 +508,14 @@ impl Pr2App {
             },
             Task::perform(query_daemon_status(), Message::DaemonStatusUpdated),
         )
+    }
+
+    fn rebuild_2d_handle(&mut self) {
+        self.studio_2d_handle = self
+            .scene
+            .layers
+            .first()
+            .map(|l| img::Handle::from_rgba(l.width, l.height, l.color_rgba.clone()));
     }
 
     fn reload_history_lists(&mut self) {
@@ -656,6 +692,16 @@ impl Pr2App {
                 self.inspector_open = !self.inspector_open;
                 Task::none()
             }
+            Message::ToggleInspectorSection(sec) => {
+                match sec {
+                    InspectorSection::Scene => self.sec_scene = !self.sec_scene,
+                    InspectorSection::Camera => self.sec_camera = !self.sec_camera,
+                    InspectorSection::Infill => self.sec_infill = !self.sec_infill,
+                    InspectorSection::Dof => self.sec_dof = !self.sec_dof,
+                    InspectorSection::Power => self.sec_power = !self.sec_power,
+                }
+                Task::none()
+            }
             Message::ToggleHud => {
                 self.hud_visible = !self.hud_visible;
                 Task::none()
@@ -728,11 +774,10 @@ impl Pr2App {
                             } else {
                                 (0.5 + nx * (canvas_aspect / tex_aspect), 0.5 + ny)
                             };
-                            self.params.pivot_uv = [u.clamp(0.02, 0.98), v.clamp(0.02, 0.98)];
                             if let Some(d) = self.scene.sample_depth_at_uv(u, v) {
                                 self.target_focus = d;
+                                self.push_live_params();
                             }
-                            self.push_live_params();
                         }
                     }
                 }
@@ -880,9 +925,9 @@ impl Pr2App {
             }
             Message::ToggleCameraMode => {
                 self.params.camera_mode = match self.params.camera_mode {
+                    CameraMode::Original2D => CameraMode::Wallpaper,
                     CameraMode::Wallpaper => CameraMode::Free3D,
                     CameraMode::Free3D => CameraMode::Original2D,
-                    CameraMode::Original2D => CameraMode::Wallpaper,
                 };
                 self.drag_button = None;
                 self.held_keys.clear();
@@ -967,6 +1012,11 @@ impl Pr2App {
                 self.push_live_params();
                 Task::none()
             }
+            Message::SetMotionScale(v) => {
+                self.params.motion_scale = v.clamp(0.0, 2.0);
+                self.push_live_params();
+                Task::none()
+            }
             Message::SetTargetFps(fps) => {
                 self.params.target_fps = fps;
                 self.push_live_params();
@@ -977,6 +1027,7 @@ impl Pr2App {
                 let (bg, fg) = default_demo_paths();
                 self.scene = scene;
                 self.scene_version += 1;
+                self.rebuild_2d_handle();
                 self.bg_paths = bg;
                 self.fg_paths = fg;
                 self.depth_error = None;
@@ -1013,6 +1064,7 @@ impl Pr2App {
                             estimated_fov_deg: None,
                         });
                         self.scene_version += 1;
+                        self.rebuild_2d_handle();
                         self.bg_paths = Some((cpath, dpath));
                         self.fg_paths = None;
                         self.depth_error = None;
@@ -1118,6 +1170,7 @@ impl Pr2App {
                         };
                         self.scene = Arc::new(scene);
                         self.scene_version += 1;
+                        self.rebuild_2d_handle();
                         self.bg_paths = bg_paths;
                         self.fg_paths = fg_paths;
                         self.depth_error = None;
@@ -1464,6 +1517,7 @@ impl Pr2App {
                     estimated_fov_deg: None,
                 });
                 self.scene_version += 1;
+                self.rebuild_2d_handle();
                 self.bg_paths = item.bg_color.zip(item.bg_depth);
                 self.fg_paths = item.fg_color.zip(item.fg_depth);
                 self.depth_error = None;
@@ -1671,6 +1725,7 @@ impl Pr2App {
                             .unwrap_or((0, 0));
                         self.scene = Arc::new(scene);
                         self.scene_version += 1;
+                        self.rebuild_2d_handle();
                         self.bg_paths = None;
                         self.fg_paths = None;
                         self.depth_error = None;
@@ -1866,19 +1921,27 @@ impl Pr2App {
             .padding(Padding::from([4, 6])),
             Space::new().height(8),
             text("LIBRARY").size(10).color(theme::TEXT_MUTED),
-            sidebar_row("3D Studio", self.nav == NavPage::Studio, NavPage::Studio),
+            sidebar_row(
+                "3D Studio",
+                Some(icons::SidebarIcon::Studio),
+                self.nav == NavPage::Studio,
+                NavPage::Studio,
+            ),
             sidebar_row(
                 format!("Favorites ({})", self.favorites.len()),
+                Some(icons::SidebarIcon::Favorites),
                 self.nav == NavPage::Favorites,
                 NavPage::Favorites,
             ),
             sidebar_row(
                 format!("Recently Viewed ({})", self.browse_history.len()),
+                Some(icons::SidebarIcon::RecentlyViewed),
                 self.nav == NavPage::BrowseHistory,
                 NavPage::BrowseHistory,
             ),
             sidebar_row(
                 format!("Wallpaper History ({})", self.wallpaper_history.len()),
+                Some(icons::SidebarIcon::WallpaperHistory),
                 self.nav == NavPage::WallpaperHistory,
                 NavPage::WallpaperHistory,
             ),
@@ -1892,11 +1955,18 @@ impl Pr2App {
             for album in &self.smart_albums {
                 nav_col = nav_col.push(
                     row![
-                        button(text(album.name.clone()).size(12))
-                            .on_press(Message::OpenSmartAlbum(album.clone()))
-                            .padding([6, 8])
-                            .width(Length::Fill)
-                            .style(theme::sidebar_item(false)),
+                        button(
+                            row![
+                                icons::sidebar_icon(icons::SidebarIcon::SmartAlbum, false),
+                                text(album.name.clone()).size(12),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        )
+                        .on_press(Message::OpenSmartAlbum(album.clone()))
+                        .padding([6, 8])
+                        .width(Length::Fill)
+                        .style(theme::sidebar_item(false)),
                         button(text("×").size(11))
                             .on_press(Message::DeleteSmartAlbum(album.id))
                             .padding([5, 6])
@@ -1913,16 +1983,19 @@ impl Pr2App {
             .push(text("DISCOVER").size(10).color(theme::TEXT_MUTED))
             .push(sidebar_row(
                 "Yande.re",
+                None,
                 self.nav == NavPage::Board(BooruHost::Yandere),
                 NavPage::Board(BooruHost::Yandere),
             ))
             .push(sidebar_row(
                 "Konachan",
+                None,
                 self.nav == NavPage::Board(BooruHost::Konachan),
                 NavPage::Board(BooruHost::Konachan),
             ))
             .push(sidebar_row(
                 "Danbooru",
+                None,
                 self.nav == NavPage::Board(BooruHost::Danbooru),
                 NavPage::Board(BooruHost::Danbooru),
             ))
@@ -1930,6 +2003,7 @@ impl Pr2App {
             .push(text("SYSTEM").size(10).color(theme::TEXT_MUTED))
             .push(sidebar_row(
                 "Depth Pro 2 Settings",
+                Some(icons::SidebarIcon::Settings),
                 self.nav == NavPage::Settings,
                 NavPage::Settings,
             ));
@@ -1990,21 +2064,36 @@ impl Pr2App {
     }
 
     fn view_studio(&self) -> Element<'_, Message> {
-        let canvas = container(
-            shader(PreviewProgram {
-                scene: Arc::clone(&self.scene),
-                scene_version: self.scene_version,
-                params: self.params,
-                offset: self.camera.offset(self.params.breathing),
-                free_cam: self.free_cam,
-                frame_counter: Arc::clone(&self.gpu_frame_counter),
-            })
+        let canvas_content: Element<'_, Message> =
+            if self.params.camera_mode == CameraMode::Original2D {
+                if let Some(ref handle) = self.studio_2d_handle {
+                    img(handle.clone())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .content_fit(ContentFit::Contain)
+                        .into()
+                } else {
+                    Space::new().width(Length::Fill).height(Length::Fill).into()
+                }
+            } else {
+                shader(PreviewProgram {
+                    scene: Arc::clone(&self.scene),
+                    scene_version: self.scene_version,
+                    params: self.params,
+                    offset: self.camera.offset(self.params.breathing),
+                    free_cam: self.free_cam,
+                    frame_counter: Arc::clone(&self.gpu_frame_counter),
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+            };
+        let canvas = container(canvas_content)
             .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(theme::studio_backdrop);
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(theme::studio_backdrop);
 
         if !self.hud_visible {
             return stack![
@@ -2063,9 +2152,9 @@ impl Pr2App {
 
         let cam_capsule = container(
             row![
-                seg_pill("Wallpaper", self.params.camera_mode == CameraMode::Wallpaper, Message::SetCameraMode(CameraMode::Wallpaper)),
-                seg_pill("Free 3D", self.params.camera_mode == CameraMode::Free3D, Message::SetCameraMode(CameraMode::Free3D)),
                 seg_pill("2D", self.params.camera_mode == CameraMode::Original2D, Message::SetCameraMode(CameraMode::Original2D)),
+                seg_pill("3D", self.params.camera_mode == CameraMode::Wallpaper, Message::SetCameraMode(CameraMode::Wallpaper)),
+                seg_pill("Free", self.params.camera_mode == CameraMode::Free3D, Message::SetCameraMode(CameraMode::Free3D)),
             ]
             .spacing(2),
         )
@@ -2105,17 +2194,6 @@ impl Pr2App {
             Space::new().width(Length::Fill),
             container(
                 row![
-                    button(
-                        text(if self.depth_pro2_running {
-                            "Running…"
-                        } else {
-                            "Depth Pro 2"
-                        })
-                        .size(11)
-                    )
-                    .on_press_maybe((!self.depth_pro2_running).then_some(Message::GenerateDepthPro2))
-                    .padding([5, 11])
-                    .style(theme::segment_button(self.depth_pro2_running)),
                     button(text(self.params.display_mode.label()).size(11))
                         .on_press(Message::CycleDisplayMode)
                         .padding([5, 11])
@@ -2311,152 +2389,185 @@ impl Pr2App {
     }
 
     fn view_inspector(&self) -> Element<'_, Message> {
+        let scene_body = column![
+            button(
+                text(if self.depth_pro2_running {
+                    format!(
+                        "Running {} ({:.0}%)",
+                        self.selected_depth_model, self.depth_progress
+                    )
+                } else {
+                    format!("Generate Depth ({})", self.selected_depth_model)
+                })
+                .size(11),
+            )
+            .on_press_maybe((!self.depth_pro2_running).then_some(Message::GenerateDepthPro2))
+            .padding([7, 12])
+            .width(Length::Fill)
+            .style(theme::accent_button),
+            if self.depth_pro2_running {
+                Element::from(
+                    progress_bar(0.0..=100.0, self.depth_progress)
+                        .length(Length::Fill)
+                        .girth(Length::Fixed(4.0))
+                        .style(theme::apple_progress_bar),
+                )
+            } else {
+                Space::new().height(0).into()
+            },
+            row![
+                button(text("Anime Demo").size(11))
+                    .on_press(Message::LoadDemoScene)
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(theme::glass_button),
+                button(text("Color + Depth").size(11))
+                    .on_press(Message::PickSinglePair)
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(theme::glass_button),
+            ]
+            .spacing(6),
+        ]
+        .spacing(8);
+
+        let mut camera_body = column![
+            thin_slider(
+                "Parallax Depth",
+                format!("{:.3}", self.params.strength),
+                0.0..=0.12,
+                self.params.strength,
+                0.002,
+                Message::SetStrength,
+            ),
+            thin_slider(
+                "Camera Motion",
+                format!("{:.2}×", self.params.motion_scale),
+                0.0..=2.0,
+                self.params.motion_scale,
+                0.05,
+                Message::SetMotionScale,
+            ),
+            thin_slider(
+                "Zoom",
+                format!("{:.2}×", self.params.zoom),
+                0.8..=1.6,
+                self.params.zoom,
+                0.02,
+                Message::SetZoom,
+            ),
+            thin_slider(
+                "Perspective FOV",
+                format!("{:.1}°", self.params.fov_deg),
+                16.0..=82.0,
+                self.params.fov_deg,
+                0.5,
+                Message::SetFov,
+            ),
+        ]
+        .spacing(10);
+        if let Some(fov) = self.scene.estimated_fov_deg {
+            camera_body = camera_body.push(
+                button(text(format!("Use Depth Pro 2 FOV ({fov:.1}°)")).size(10))
+                    .on_press(Message::ApplyEstimatedFov)
+                    .padding([4, 10])
+                    .width(Length::Fill)
+                    .style(theme::glass_button),
+            );
+        }
+        camera_body = camera_body.push(thin_slider(
+            "Idle Breathing",
+            format!("{:.2}", self.params.breathing),
+            0.0..=1.0,
+            self.params.breathing,
+            0.02,
+            Message::SetBreathing,
+        ));
+
+        let infill_body = column![
+            text("Disocclusion Infill").size(10).color(theme::TEXT_MUTED),
+            row![
+                tip_pill("Off", self.params.infill == InfillMode::Off, Message::SetInfill(InfillMode::Off), InfillMode::Off.description()),
+                tip_pill("Diffusion", self.params.infill == InfillMode::Diffusion, Message::SetInfill(InfillMode::Diffusion), InfillMode::Diffusion.description()),
+                tip_pill("Telea", self.params.infill == InfillMode::Telea, Message::SetInfill(InfillMode::Telea), InfillMode::Telea.description()),
+                tip_pill("Dream", self.params.infill == InfillMode::DreamBlur, Message::SetInfill(InfillMode::DreamBlur), InfillMode::DreamBlur.description()),
+            ]
+            .spacing(4),
+            text(self.params.infill.description()).size(10).color(theme::TEXT_MUTED),
+            thin_slider(
+                "3DGS Splat Scale",
+                format!("{:.2}", self.params.splat_scale),
+                0.5..=2.5,
+                self.params.splat_scale,
+                0.05,
+                Message::SetSplatScale,
+            ),
+            text(format!("Splat tech — {}", self.params.tech.description()))
+                .size(10)
+                .color(theme::TEXT_MUTED),
+        ]
+        .spacing(10);
+
+        let dof_body = column![
+            tip_pill(
+                "SS DoF",
+                self.params.ss_dof,
+                Message::ToggleSsDof,
+                "Screen-Space Depth of Field using the hardware depth buffer.",
+            ),
+            thin_slider(
+                "Focus Plane",
+                format!("{:.2}", self.params.focus),
+                0.0..=1.0,
+                self.params.focus,
+                0.01,
+                Message::SetFocus,
+            ),
+            text("Click image to smoothly rack focus")
+                .size(10)
+                .color(theme::TEXT_MUTED),
+            thin_slider(
+                "SS DoF Blur",
+                format!("{:.2}", self.params.dof_strength),
+                0.0..=1.2,
+                self.params.dof_strength,
+                0.02,
+                Message::SetDofStrength,
+            ),
+        ]
+        .spacing(10);
+
+        let power_body = column![
+            row![
+                seg_pill("Auto", self.params.target_fps == 0, Message::SetTargetFps(0)),
+                seg_pill("30", self.params.target_fps == 30, Message::SetTargetFps(30)),
+                seg_pill("60", self.params.target_fps == 60, Message::SetTargetFps(60)),
+                seg_pill("120", self.params.target_fps == 120, Message::SetTargetFps(120)),
+                seg_pill("Max", self.params.target_fps >= 9999, Message::SetTargetFps(9999)),
+            ]
+            .spacing(3),
+            text(format!(
+                "Auto = hardware max ({} Hz) · Max = uncapped · Breathing 0 = 0% idle GPU",
+                pr2_platform::primary_refresh_rate_hz()
+            ))
+            .size(10)
+            .color(theme::TEXT_MUTED),
+        ]
+        .spacing(8);
+
         let content = scrollable(
             column![
                 text("ADJUST").size(10).color(theme::TEXT_MUTED),
-                container(
-                    column![
-                        text("3D PROJECTION").size(10).color(theme::TEXT_SECONDARY),
-                        thin_slider("Parallax Depth", format!("{:.3}", self.params.strength), 0.0..=0.12, self.params.strength, 0.002, Message::SetStrength),
-                        {
-                            let is_custom_pivot = (self.params.pivot_uv[0] - 0.5).abs() > 0.005
-                                || (self.params.pivot_uv[1] - 0.5).abs() > 0.005;
-                            row![
-                                text(if is_custom_pivot {
-                                    format!(
-                                        "Pivot: ({:.0}%, {:.0}%)",
-                                        self.params.pivot_uv[0] * 100.0,
-                                        self.params.pivot_uv[1] * 100.0
-                                    )
-                                } else {
-                                    "Click image to set 3D pivot (x, y, z)".to_string()
-                                })
-                                .size(10)
-                                .color(theme::TEXT_MUTED),
-                                Space::new().width(Length::Fill),
-                                if is_custom_pivot {
-                                    Element::from(
-                                        button(text("Reset Pivot").size(10))
-                                            .on_press(Message::ResetPivot)
-                                            .padding([2, 7])
-                                            .style(theme::segment_button(false)),
-                                    )
-                                } else {
-                                    Space::new().width(0).into()
-                                },
-                            ]
-                            .align_y(Alignment::Center)
-                        },
-                        thin_slider("Zoom", format!("{:.2}×", self.params.zoom), 0.8..=1.6, self.params.zoom, 0.02, Message::SetZoom),
-                        button(
-                            text(if self.depth_pro2_running {
-                                format!("Running {} ({:.0}%)", self.selected_depth_model, self.depth_progress)
-                            } else {
-                                format!("Generate Depth ({})", self.selected_depth_model)
-                            })
-                            .size(11)
-                        )
-                        .on_press_maybe(
-                            (!self.depth_pro2_running).then_some(Message::GenerateDepthPro2),
-                        )
-                        .padding([7, 12])
-                        .width(Length::Fill)
-                        .style(theme::accent_button),
-                        if self.depth_pro2_running {
-                            Element::from(
-                                progress_bar(0.0..=100.0, self.depth_progress)
-                                    .length(Length::Fill)
-                                    .girth(Length::Fixed(4.0))
-                                    .style(theme::apple_progress_bar),
-                            )
-                        } else {
-                            Space::new().height(0).into()
-                        },
-                    ]
-                    .spacing(10)
-                    .padding(12)
-                )
-                .width(Length::Fill)
-                .style(theme::inset_card),
-                container(
-                    column![
-                        text("3DGS RENDERING & INFILL").size(10).color(theme::TEXT_SECONDARY),
-                        text("Disocclusion Infill").size(10).color(theme::TEXT_MUTED),
-                        row![
-                            tip_pill("Off", self.params.infill == InfillMode::Off, Message::SetInfill(InfillMode::Off), InfillMode::Off.description()),
-                            tip_pill("Diffusion", self.params.infill == InfillMode::Diffusion, Message::SetInfill(InfillMode::Diffusion), InfillMode::Diffusion.description()),
-                            tip_pill("Telea", self.params.infill == InfillMode::Telea, Message::SetInfill(InfillMode::Telea), InfillMode::Telea.description()),
-                            tip_pill("Dream", self.params.infill == InfillMode::DreamBlur, Message::SetInfill(InfillMode::DreamBlur), InfillMode::DreamBlur.description()),
-                        ]
-                        .spacing(4),
-                        text(self.params.infill.description()).size(10).color(theme::TEXT_MUTED),
-                        text(format!("Splat tech — {}", self.params.tech.description())).size(10).color(theme::TEXT_MUTED),
-                        thin_slider("3DGS Splat Scale", format!("{:.2}", self.params.splat_scale), 0.5..=2.5, self.params.splat_scale, 0.05, Message::SetSplatScale),
-                        thin_slider("Perspective FOV", format!("{:.1}°", self.params.fov_deg), 16.0..=82.0, self.params.fov_deg, 0.5, Message::SetFov),
-                        if let Some(fov) = self.scene.estimated_fov_deg {
-                            Element::from(
-                                button(text(format!("Use Depth Pro 2 FOV ({fov:.1}°)")).size(10))
-                                    .on_press(Message::ApplyEstimatedFov)
-                                    .padding([4, 10])
-                                    .width(Length::Fill)
-                                    .style(theme::glass_button),
-                            )
-                        } else {
-                            Space::new().height(0).into()
-                        },
-                        tip_pill("SS DoF", self.params.ss_dof, Message::ToggleSsDof, "Screen-Space Depth of Field using the hardware depth buffer."),
-                        thin_slider("Focus Plane", format!("{:.2}", self.params.focus), 0.0..=1.0, self.params.focus, 0.01, Message::SetFocus),
-                        text("Click image to smoothly rack focus").size(10).color(theme::TEXT_MUTED),
-                        thin_slider("SS DoF Blur", format!("{:.2}", self.params.dof_strength), 0.0..=1.2, self.params.dof_strength, 0.02, Message::SetDofStrength),
-                        thin_slider("Idle Breathing", format!("{:.2}", self.params.breathing), 0.0..=1.0, self.params.breathing, 0.02, Message::SetBreathing),
-                    ]
-                    .spacing(10)
-                    .padding(12)
-                )
-                .width(Length::Fill)
-                .style(theme::inset_card),
-                container(
-                    column![
-                        text("POWER & FPS CAP").size(10).color(theme::TEXT_SECONDARY),
-                        row![
-                            seg_pill("Auto", self.params.target_fps == 0, Message::SetTargetFps(0)),
-                            seg_pill("30", self.params.target_fps == 30, Message::SetTargetFps(30)),
-                            seg_pill("60", self.params.target_fps == 60, Message::SetTargetFps(60)),
-                            seg_pill("120", self.params.target_fps == 120, Message::SetTargetFps(120)),
-                            seg_pill("Max", self.params.target_fps >= 9999, Message::SetTargetFps(9999)),
-                        ]
-                        .spacing(3),
-                        text(format!("Auto = hardware max ({} Hz) · Max = uncapped · Breathing 0 = 0% idle GPU", pr2_platform::primary_refresh_rate_hz())).size(10).color(theme::TEXT_MUTED),
-                    ]
-                    .spacing(8)
-                    .padding(12)
-                )
-                .width(Length::Fill)
-                .style(theme::inset_card),
-                container(
-                    column![
-                        text("SCENES").size(10).color(theme::TEXT_SECONDARY),
-                        button(text("Anime Demo").size(11))
-                            .on_press(Message::LoadDemoScene)
-                            .padding([6, 10])
-                            .width(Length::Fill)
-                            .style(theme::glass_button),
-                        button(text("Color + Depth").size(11))
-                            .on_press(Message::PickSinglePair)
-                            .padding([6, 10])
-                            .width(Length::Fill)
-                            .style(theme::glass_button),
-                    ]
-                    .spacing(8)
-                    .padding(12)
-                )
-                .width(Length::Fill)
-                .style(theme::inset_card),
+                collapsible_section("DEPTH & SCENE", self.sec_scene, InspectorSection::Scene, scene_body.into()),
+                collapsible_section("3D & CAMERA", self.sec_camera, InspectorSection::Camera, camera_body.into()),
+                collapsible_section("RENDERING & INFILL", self.sec_infill, InspectorSection::Infill, infill_body.into()),
+                collapsible_section("SCREEN-SPACE DOF", self.sec_dof, InspectorSection::Dof, dof_body.into()),
+                collapsible_section("POWER & FPS", self.sec_power, InspectorSection::Power, power_body.into()),
                 container(Space::new().height(1)).width(Length::Fill).style(theme::hairline),
                 text(&self.status_toast).size(11).color(theme::TEXT_SECONDARY),
-                text("Keys: 1-4 Tech · P Persp/Ortho · V Free 3D · R Reset").size(10).color(theme::TEXT_MUTED),
+                text("Keys: 1-3 Tech · P Persp/Ortho · V Mode · R Reset").size(10).color(theme::TEXT_MUTED),
             ]
-            .spacing(10)
+            .spacing(8)
             .padding(14),
         );
 
@@ -2762,16 +2873,18 @@ impl Pr2App {
         is_fav: bool,
     ) -> Element<'a, Message> {
         let key = post.cache_key();
+        let inner_w = (w - 4.0).max(1.0);
+        let inner_h = (h - 4.0).max(1.0);
         let base: Element<'_, Message> = if let Some(handle) = self.thumbs.get(&key) {
             img(handle.clone())
-                .width(Length::Fixed(w))
-                .height(Length::Fixed(h))
+                .width(Length::Fixed(inner_w))
+                .height(Length::Fixed(inner_h))
                 .content_fit(fit)
                 .into()
         } else {
             container(text(format!("#{}", post.id)).size(11).color(theme::TEXT_MUTED))
-                .width(Length::Fixed(w))
-                .height(Length::Fixed(h))
+                .width(Length::Fixed(inner_w))
+                .height(Length::Fixed(inner_h))
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center)
                 .style(theme::photo_card)
@@ -2797,13 +2910,13 @@ impl Pr2App {
         let card = stack![
             base,
             column![badge_row, Space::new().height(Length::Fill)]
-                .width(Length::Fixed(w))
-                .height(Length::Fixed(h)),
+                .width(Length::Fixed(inner_w))
+                .height(Length::Fixed(inner_h)),
         ];
 
         button(card)
             .on_press(Message::OpenDetail(post.clone()))
-            .padding(0)
+            .padding(2)
             .style(theme::card_button)
             .into()
     }
@@ -3481,17 +3594,54 @@ impl Pr2App {
     }
 }
 
-fn sidebar_row<'a>(label: impl Into<String>, active: bool, nav: NavPage) -> Element<'a, Message> {
-    button(
-        row![text(label.into()).size(12.5)]
-            .width(Length::Fill)
-            .align_y(Alignment::Center),
+fn sidebar_row<'a>(
+    label: impl Into<String>,
+    icon: Option<icons::SidebarIcon>,
+    active: bool,
+    nav: NavPage,
+) -> Element<'a, Message> {
+    let mut r = row![].spacing(8).width(Length::Fill).align_y(Alignment::Center);
+    if let Some(ic) = icon {
+        r = r.push(icons::sidebar_icon(ic, active));
+    }
+    r = r.push(text(label.into()).size(12.5));
+    button(r)
+        .on_press(Message::Navigate(nav))
+        .padding([6, 10])
+        .width(Length::Fill)
+        .style(theme::sidebar_item(active))
+        .into()
+}
+
+fn collapsible_section<'a>(
+    title: &'a str,
+    open: bool,
+    section: InspectorSection,
+    body: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let chevron = if open { "▾" } else { "▸" };
+    let header = button(
+        row![
+            text(chevron).size(10).color(theme::TEXT_MUTED),
+            text(title).size(10).color(theme::TEXT_SECONDARY),
+            Space::new().width(Length::Fill),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
     )
-    .on_press(Message::Navigate(nav))
-    .padding([6, 10])
+    .on_press(Message::ToggleInspectorSection(section))
+    .padding([4, 2])
     .width(Length::Fill)
-    .style(theme::sidebar_item(active))
-    .into()
+    .style(theme::sidebar_item(false));
+
+    let mut col = column![header].spacing(if open { 10 } else { 0 });
+    if open {
+        col = col.push(body);
+    }
+    container(col.padding([8, 12]))
+        .width(Length::Fill)
+        .style(theme::inset_card)
+        .into()
 }
 
 fn seg_pill<'a>(label: &'a str, active: bool, msg: Message) -> Element<'a, Message> {
