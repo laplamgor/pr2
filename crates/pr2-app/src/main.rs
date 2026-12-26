@@ -102,6 +102,7 @@ enum Message {
     CleanUnusedDepthModels,
     RefreshDepthModels,
     OpenDepthCacheFolder,
+    DismissDepthError,
 
     // Booru Grid & Filter Controls
     SetSearchQuery(String),
@@ -159,6 +160,7 @@ enum Message {
     SaveOriginal(BooruPost),
     SaveOriginalDone(Result<String, String>),
     SearchByTag(String),
+    SelectStudioVariant(String),
     OpenPostInStudio(BooruPost),
     StudioImageReady {
         title: String,
@@ -206,6 +208,7 @@ struct Pr2App {
     depth_stage: String,
     depth_started_at: Option<Instant>,
     depth_progress_file: Option<PathBuf>,
+    depth_error: Option<String>,
     downloading_model: Option<String>,
     hw_profile: HardwareProfile,
     spinner_frame: usize,
@@ -239,6 +242,7 @@ struct Pr2App {
     full_raw_bytes: HashMap<String, Vec<u8>>,
     loading_full: bool,
     loading_studio_post: bool,
+    selected_studio_url: Option<String>,
 }
 
 fn default_demo_paths() -> (Option<(PathBuf, PathBuf)>, Option<(PathBuf, PathBuf)>) {
@@ -442,6 +446,7 @@ impl Pr2App {
                 depth_stage: String::new(),
                 depth_started_at: None,
                 depth_progress_file: None,
+                depth_error: None,
                 downloading_model: None,
                 hw_profile,
                 spinner_frame: 0,
@@ -469,6 +474,7 @@ impl Pr2App {
                 full_raw_bytes: HashMap::new(),
                 loading_full: false,
                 loading_studio_post: false,
+                selected_studio_url: None,
             },
             Task::perform(query_daemon_status(), Message::DaemonStatusUpdated),
         )
@@ -957,6 +963,7 @@ impl Pr2App {
                 self.scene_version += 1;
                 self.bg_paths = bg;
                 self.fg_paths = fg;
+                self.depth_error = None;
                 self.status_toast = "Loaded Coastal Overlook (16:9 anime demo)".to_string();
                 let _ = send_ipc_command(&DaemonCommand::SetDemoScene {
                     params: self.params,
@@ -992,6 +999,7 @@ impl Pr2App {
                         self.scene_version += 1;
                         self.bg_paths = Some((cpath, dpath));
                         self.fg_paths = None;
+                        self.depth_error = None;
                         self.status_toast = format!("Loaded {name}");
                     }
                     Err(e) => self.status_toast = format!("Load failed: {e}"),
@@ -1021,6 +1029,7 @@ impl Pr2App {
                     return Task::none();
                 };
                 self.depth_pro2_running = true;
+                self.depth_error = None;
                 self.depth_progress = 4.0;
                 self.depth_stage = format!("Starting {}...", self.selected_depth_model);
                 self.depth_started_at = Some(Instant::now());
@@ -1034,6 +1043,8 @@ impl Pr2App {
                 let job_dir = scenes_dir().join(format!("dp2_{job_id}"));
                 let progress_file = job_dir.join("progress.txt");
                 let model_name = self.selected_depth_model.clone();
+                let (sw, sh) = pr2_platform::primary_screen_size();
+                let max_depth_dim = sw.max(sh).max(1920);
                 self.depth_progress_file = Some(progress_file.clone());
 
                 Task::perform(
@@ -1043,6 +1054,7 @@ impl Pr2App {
                             python,
                             script,
                             model_name,
+                            max_depth_dim,
                             progress_file,
                             scene_snapshot,
                             job_dir,
@@ -1092,12 +1104,16 @@ impl Pr2App {
                         self.scene_version += 1;
                         self.bg_paths = bg_paths;
                         self.fg_paths = fg_paths;
+                        self.depth_error = None;
                         self.status_toast = format!(
                             "{} complete in {elapsed_secs:.1}s{fov_msg}!",
                             self.selected_depth_model
                         );
                     }
-                    Err(e) => self.status_toast = format!("Depth Pro 2 failed: {e}"),
+                    Err(e) => {
+                        self.depth_error = Some(e.clone());
+                        self.status_toast = format!("Depth Pro 2 failed: {e}");
+                    }
                 }
                 Task::none()
             }
@@ -1198,6 +1214,10 @@ impl Pr2App {
             }
             Message::OpenDepthCacheFolder => {
                 open_folder(&torch_checkpoints_dir());
+                Task::none()
+            }
+            Message::DismissDepthError => {
+                self.depth_error = None;
                 Task::none()
             }
 
@@ -1430,6 +1450,7 @@ impl Pr2App {
                 self.scene_version += 1;
                 self.bg_paths = item.bg_color.zip(item.bg_depth);
                 self.fg_paths = item.fg_color.zip(item.fg_depth);
+                self.depth_error = None;
                 self.params = item.params;
                 if apply_desktop {
                     return self.apply_current_scene_to_desktop();
@@ -1469,6 +1490,7 @@ impl Pr2App {
                 }
                 let key = post.cache_key();
                 self.selected_post = Some(post.clone());
+                self.selected_studio_url = Some(post.best_studio_url().to_string());
                 if self.full_images.contains_key(&key) {
                     self.loading_full = false;
                     return Task::none();
@@ -1486,6 +1508,7 @@ impl Pr2App {
             }
             Message::CloseDetail => {
                 self.selected_post = None;
+                self.selected_studio_url = None;
                 Task::none()
             }
             Message::StepDetail(delta) => {
@@ -1560,13 +1583,21 @@ impl Pr2App {
                 self.posts.clear();
                 self.fetch_board_task(host, 1, false)
             }
+            Message::SelectStudioVariant(url) => {
+                self.selected_studio_url = Some(url);
+                Task::none()
+            }
             Message::OpenPostInStudio(post) => {
                 if self.loading_studio_post {
                     return Task::none();
                 }
                 let key = post.cache_key();
                 let title = format!("{} #{}", post.host.label(), post.id);
-                let studio_url = post.best_studio_url().to_string();
+                let studio_url = self
+                    .selected_studio_url
+                    .clone()
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or_else(|| post.best_studio_url().to_string());
                 let view_url = post.best_view_url().to_string();
                 let cached = (studio_url == view_url)
                     .then(|| self.full_raw_bytes.get(&key).cloned())
@@ -1625,8 +1656,10 @@ impl Pr2App {
                         self.scene_version += 1;
                         self.bg_paths = None;
                         self.fg_paths = None;
+                        self.depth_error = None;
                         self.nav = NavPage::Studio;
                         self.selected_post = None;
+                        self.selected_studio_url = None;
                         self.status_toast = format!(
                             "Opened {title} ({w}×{h}) — click Depth Pro 2 for real 3D depth"
                         );
@@ -2141,6 +2174,38 @@ impl Pr2App {
                     .align_x(Alignment::Center)
                     .padding(Padding::new(0.0).bottom(22)),
             );
+        }
+
+        if let Some(ref err) = self.depth_error {
+            if !self.depth_pro2_running {
+                overlay = overlay.push(
+                    container(
+                        container(
+                            row![
+                                text(err.clone())
+                                    .size(11.5)
+                                    .color(Color::from_rgb(1.0, 0.62, 0.62)),
+                                button(text("Depth Settings").size(11))
+                                    .on_press(Message::Navigate(NavPage::Settings))
+                                    .padding([5, 11])
+                                    .style(theme::accent_button),
+                                button(text("Dismiss").size(11))
+                                    .on_press(Message::DismissDepthError)
+                                    .padding([5, 10])
+                                    .style(theme::segment_button(false)),
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center)
+                            .padding([9, 14]),
+                        )
+                        .max_width(780)
+                        .style(theme::glass_panel),
+                    )
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .padding(Padding::new(0.0).bottom(12)),
+                );
+            }
         }
 
         if !self.scene.has_real_depth() && !self.depth_pro2_running {
@@ -2971,6 +3036,23 @@ impl Pr2App {
             text("Loading artwork...").size(14).color(theme::TEXT_SECONDARY).into()
         };
 
+        let variants = post.studio_variants();
+        let active_studio_url = self
+            .selected_studio_url
+            .as_deref()
+            .unwrap_or_else(|| post.best_studio_url());
+        let mut res_row = row![].spacing(2);
+        for v in variants {
+            let is_active = v.url == active_studio_url;
+            res_row = res_row.push(
+                button(text(v.label).size(10.5))
+                    .on_press(Message::SelectStudioVariant(v.url))
+                    .padding([5, 9])
+                    .style(theme::segment_button(is_active)),
+            );
+        }
+        let res_capsule = container(res_row).padding(4).style(theme::glass_capsule);
+
         let top_bar = row![
             container(
                 row![
@@ -3025,6 +3107,7 @@ impl Pr2App {
             )
             .padding(4)
             .style(theme::glass_capsule),
+            res_capsule,
             button(
                 text(if self.loading_studio_post {
                     "Downloading Full Res…"
@@ -3513,6 +3596,7 @@ async fn run_depth_pro2_job(
     python: PathBuf,
     script: PathBuf,
     model_name: String,
+    max_depth_dim: u32,
     progress_file: PathBuf,
     scene: Arc<SceneAsset>,
     job_dir: PathBuf,
@@ -3550,6 +3634,8 @@ async fn run_depth_pro2_job(
         .arg(&script)
         .arg("--model")
         .arg(&model_name)
+        .arg("--max-size")
+        .arg(max_depth_dim.to_string())
         .arg("--progress-file")
         .arg(&progress_file);
 
@@ -3574,6 +3660,12 @@ async fn run_depth_pro2_job(
     let output = cmd.output().await?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        if let Some(msg) = stderr
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("PR2_USER_ERROR:"))
+        {
+            anyhow::bail!("{}", msg.trim());
+        }
         let tail: String = stderr
             .lines()
             .rev()

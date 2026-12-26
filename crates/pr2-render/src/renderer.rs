@@ -523,6 +523,18 @@ impl Pr2Renderer {
         splats: &[GaussianSplat],
         label_prefix: &str,
     ) -> (wgpu::BindGroup, wgpu::BindGroup, u32) {
+        let max_splats = ((device.limits().max_storage_buffer_binding_size as usize)
+            / std::mem::size_of::<GaussianSplat>())
+        .max(1);
+        let splats = if splats.len() > max_splats {
+            log::warn!(
+                "{label_prefix}: clamping {} splats to device storage buffer limit ({max_splats})",
+                splats.len()
+            );
+            &splats[..max_splats]
+        } else {
+            splats
+        };
         let count = splats.len() as u32;
         let dummy = GaussianSplat::zeroed();
         let storage_bytes = if splats.is_empty() {
@@ -584,7 +596,10 @@ impl Pr2Renderer {
         layer: &LayerAsset,
         infill: InfillMode,
     ) -> GpuLayer {
-        let splats = build_layer_splats(layer, 1_600_000, infill);
+        let device_max = ((device.limits().max_storage_buffer_binding_size as usize)
+            / std::mem::size_of::<GaussianSplat>())
+        .max(1);
+        let splats = build_layer_splats(layer, device_max.min(1_600_000), infill);
         let hybrid_data = if layer.width >= 2 && layer.height >= 2 {
             let (verts, indices) = build_surface_mesh(layer);
             let cliff_splats = build_cliff_and_infill_splats(layer, infill);

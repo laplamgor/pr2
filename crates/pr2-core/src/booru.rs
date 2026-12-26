@@ -153,6 +153,14 @@ pub struct BooruPost {
     pub width: u32,
     #[serde(default, deserialize_with = "de_null_u32")]
     pub height: u32,
+    #[serde(default, deserialize_with = "de_null_u32")]
+    pub sample_width: u32,
+    #[serde(default, deserialize_with = "de_null_u32")]
+    pub sample_height: u32,
+    #[serde(default, deserialize_with = "de_null_u32")]
+    pub jpeg_width: u32,
+    #[serde(default, deserialize_with = "de_null_u32")]
+    pub jpeg_height: u32,
     #[serde(default, deserialize_with = "de_null_string")]
     pub source: String,
     #[serde(default, deserialize_with = "de_null_string")]
@@ -251,6 +259,88 @@ impl BooruPost {
             &self.preview_url
         }
     }
+
+    /// Available deduplicated image resolutions ordered from smaller/faster to largest.
+    pub fn studio_variants(&self) -> Vec<ImageVariant> {
+        let mut out: Vec<ImageVariant> = Vec::new();
+        let mut push_unique = |label: String, url: &str| {
+            if url.is_empty() || out.iter().any(|v| v.url == url) {
+                return;
+            }
+            out.push(ImageVariant {
+                label,
+                url: url.to_string(),
+            });
+        };
+
+        let has_distinct_file = !self.file_url.is_empty() && self.file_url != self.jpeg_url;
+        let has_jpeg = !self.jpeg_url.is_empty();
+
+        if !self.sample_url.is_empty()
+            && self.sample_url != self.jpeg_url
+            && self.sample_url != self.file_url
+        {
+            let label = if self.sample_width > 0 && self.sample_height > 0 {
+                format!("{}×{}", self.sample_width, self.sample_height)
+            } else {
+                "Sample".to_string()
+            };
+            push_unique(label, &self.sample_url);
+        }
+
+        if has_jpeg {
+            let (jw, jh) = if self.jpeg_width > 0 && self.jpeg_height > 0 {
+                (self.jpeg_width, self.jpeg_height)
+            } else {
+                (self.width, self.height)
+            };
+            let label = match (jw > 0 && jh > 0, has_distinct_file) {
+                (true, true) => format!("{jw}×{jh} JPG"),
+                (true, false) => format!("{jw}×{jh}"),
+                (false, true) => "Full JPG".to_string(),
+                (false, false) => "Full".to_string(),
+            };
+            push_unique(label, &self.jpeg_url);
+        }
+
+        if has_distinct_file {
+            let ext = self
+                .file_url
+                .rsplit('.')
+                .next()
+                .and_then(|e| e.split('?').next())
+                .map(|e| e.to_ascii_uppercase())
+                .filter(|e| matches!(e.as_str(), "PNG" | "JPG" | "JPEG" | "WEBP" | "BMP" | "AVIF"));
+            let label = match (self.width > 0 && self.height > 0, has_jpeg) {
+                (true, true) => format!(
+                    "{}×{} {}",
+                    self.width,
+                    self.height,
+                    ext.as_deref().unwrap_or("Orig")
+                ),
+                (true, false) => format!("{}×{}", self.width, self.height),
+                (false, true) => ext.unwrap_or_else(|| "Original".to_string()),
+                (false, false) => "Original".to_string(),
+            };
+            push_unique(label, &self.file_url);
+        }
+
+        drop(push_unique);
+        if out.is_empty() && !self.preview_url.is_empty() {
+            out.push(ImageVariant {
+                label: "Preview".to_string(),
+                url: self.preview_url.clone(),
+            });
+        }
+        out
+    }
+}
+
+/// Selectable image resolution variant for opening in 3D Studio.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageVariant {
+    pub label: String,
+    pub url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -259,6 +349,10 @@ struct DanbooruVariant {
     r#type: String,
     #[serde(default, deserialize_with = "de_null_string")]
     url: String,
+    #[serde(default, deserialize_with = "de_null_u32")]
+    width: u32,
+    #[serde(default, deserialize_with = "de_null_u32")]
+    height: u32,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -303,6 +397,8 @@ impl From<DanbooruRawPost> for BooruPost {
 
         let mut preview_url = raw.preview_file_url;
         let mut sample_url = raw.large_file_url;
+        let mut sample_width = 0u32;
+        let mut sample_height = 0u32;
         let mut file_url = raw.file_url;
 
         if let Some(asset) = raw.media_asset {
@@ -311,23 +407,26 @@ impl From<DanbooruRawPost> for BooruPost {
                     .variants
                     .iter()
                     .find(|v| v.r#type == kind && !v.url.is_empty())
-                    .map(|v| v.url.clone())
             };
             if let Some(v) = find_variant("360x360").or_else(|| find_variant("720x720")) {
-                preview_url = v;
+                preview_url = v.url.clone();
             } else if preview_url.is_empty() {
                 if let Some(v) = find_variant("180x180") {
-                    preview_url = v;
+                    preview_url = v.url.clone();
                 }
             }
-            if sample_url.is_empty() {
-                if let Some(v) = find_variant("sample").or_else(|| find_variant("720x720")) {
-                    sample_url = v;
+            if let Some(v) = find_variant("sample").or_else(|| find_variant("720x720")) {
+                if sample_url.is_empty() {
+                    sample_url = v.url.clone();
+                }
+                if sample_url == v.url {
+                    sample_width = v.width;
+                    sample_height = v.height;
                 }
             }
             if file_url.is_empty() {
                 if let Some(v) = find_variant("original") {
-                    file_url = v;
+                    file_url = v.url.clone();
                 }
             }
         }
@@ -339,6 +438,10 @@ impl From<DanbooruRawPost> for BooruPost {
             score: raw.score,
             width: raw.image_width,
             height: raw.image_height,
+            sample_width,
+            sample_height,
+            jpeg_width: 0,
+            jpeg_height: 0,
             source: raw.source,
             preview_url,
             sample_url,
@@ -707,6 +810,10 @@ mod tests {
             score: 42,
             width: 3840,
             height: 2160,
+            sample_width: 0,
+            sample_height: 0,
+            jpeg_width: 0,
+            jpeg_height: 0,
             source: "https://i.pximg.net/img-original/img/2026/01/01/123456789_p0.png".into(),
             preview_url: "https://example.com/p.jpg".into(),
             sample_url: String::new(),
@@ -791,5 +898,32 @@ mod tests {
 
         post.file_url.clear();
         assert_eq!(post.best_studio_url(), "https://example.com/sample.jpg");
+    }
+
+    #[test]
+    fn studio_variants_lists_and_deduplicates_resolutions() {
+        let mut post = sample_post();
+        post.sample_url = "https://example.com/sample.jpg".into();
+        post.sample_width = 1500;
+        post.sample_height = 844;
+        post.jpeg_url = "https://example.com/full.jpg".into();
+        post.jpeg_width = 3840;
+        post.jpeg_height = 2160;
+        post.file_url = "https://example.com/raw.png".into();
+
+        let vars = post.studio_variants();
+        assert_eq!(vars.len(), 3);
+        assert_eq!(vars[0].label, "1500×844");
+        assert_eq!(vars[0].url, "https://example.com/sample.jpg");
+        assert_eq!(vars[1].label, "3840×2160 JPG");
+        assert_eq!(vars[1].url, "https://example.com/full.jpg");
+        assert_eq!(vars[2].label, "3840×2160 PNG");
+        assert_eq!(vars[2].url, "https://example.com/raw.png");
+
+        // Deduplicates when jpeg_url == file_url
+        post.file_url = post.jpeg_url.clone();
+        let dedup = post.studio_variants();
+        assert_eq!(dedup.len(), 2);
+        assert_eq!(dedup[1].label, "3840×2160");
     }
 }

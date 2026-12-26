@@ -879,8 +879,8 @@ impl<'a> BuildCtx<'a> {
         let mean_a = sa / cnt;
         let mean_d = sd / opaque_cnt;
 
-        if size <= 1 {
-            self.emit_leaf(x0, y0, 1, mean_r, mean_g, mean_b, mean_a, mean_d);
+        if size <= self.base_stride {
+            self.emit_leaf(x0, y0, size, mean_r, mean_g, mean_b, mean_a, mean_d);
             return;
         }
 
@@ -952,7 +952,12 @@ pub fn build_layer_splats(
         .filter(|px| px[3] >= 8)
         .count()
         .max(1);
-    let base_stride = if active_px > max_splats * 2 { 2 } else { 1 };
+    let mut base_stride = 1usize;
+    while base_stride < 16
+        && w.div_ceil(base_stride) * h.div_ceil(base_stride) > max_splats.saturating_mul(2)
+    {
+        base_stride *= 2;
+    }
     let tex_aspect = w as f32 / h as f32;
     let world_per_px = 1.0 / h as f32;
 
@@ -994,6 +999,16 @@ pub fn build_layer_splats(
                 ctx.emit_far_underlay();
             }
         }
+    }
+
+    if max_splats > 0 && ctx.out.len() > max_splats {
+        let len = ctx.out.len();
+        let mut decimated = Vec::with_capacity(max_splats);
+        for i in 0..max_splats {
+            let idx = (i as u128 * len as u128 / max_splats as u128) as usize;
+            decimated.push(ctx.out[idx]);
+        }
+        return decimated;
     }
 
     ctx.out
@@ -1144,5 +1159,28 @@ mod tests {
                 "mode {mode:?} should emit infill surfels"
             );
         }
+    }
+
+    #[test]
+    fn noisy_high_res_layer_respects_max_splats_cap() {
+        let w = 256u32;
+        let h = 256u32;
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let n = (x.wrapping_mul(73) ^ y.wrapping_mul(151)) as u8;
+                rgba.extend_from_slice(&[n, n.wrapping_mul(3), n.wrapping_add(97), 255]);
+            }
+        }
+        let layer = LayerAsset::from_flat_image("Noisy", w, h, rgba);
+        let max_splats = 4_000usize;
+        let splats = build_layer_splats(&layer, max_splats, InfillMode::Off);
+        assert!(!splats.is_empty());
+        assert!(
+            splats.len() <= max_splats,
+            "expected <= {max_splats} splats, got {}",
+            splats.len()
+        );
+        assert!(splats.len() * size_of::<GaussianSplat>() <= 128 * 1024 * 1024);
     }
 }

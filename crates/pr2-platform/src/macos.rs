@@ -34,6 +34,20 @@ pub fn primary_refresh_rate_hz() -> u32 {
         .unwrap_or(60)
 }
 
+/// Primary monitor physical pixel dimensions `(width, height)`.
+pub fn primary_screen_size() -> (u32, u32) {
+    MainThreadMarker::new()
+        .and_then(NSScreen::mainScreen)
+        .map(|s| {
+            let f = s.frame();
+            let scale = s.backingScaleFactor();
+            let w = (f.size.width * scale).round().max(1.0) as u32;
+            let h = (f.size.height * scale).round().max(1.0) as u32;
+            (w, h)
+        })
+        .unwrap_or((1920, 1080))
+}
+
 impl MacDesktopHost {
     pub fn new() -> Result<Self> {
         let mtm = MainThreadMarker::new()

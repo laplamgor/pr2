@@ -21,6 +21,7 @@ import argparse
 import json
 import math
 import os
+import sys
 from pathlib import Path
 from typing import Optional
 
@@ -29,6 +30,43 @@ import numpy as np
 from PIL import Image, ImageOps
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.80")
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:False")
+
+
+def _configure_strict_vram_limit(device) -> tuple[Optional[float], Optional[float]]:
+    """Cap CUDA allocation to free VRAM minus headroom so PyTorch fails fast instead of swapping."""
+    import torch
+
+    if device.type != "cuda":
+        return None, None
+    try:
+        free_bytes, total_bytes = torch.cuda.mem_get_info(device)
+        headroom = 512 * 1024 * 1024  # Keep 512 MiB for OS/desktop/renderer
+        usable = max(0, free_bytes - headroom)
+        frac = max(0.10, min(0.88, usable / float(max(total_bytes, 1))))
+        torch.cuda.set_per_process_memory_fraction(frac, device)
+        free_gb = free_bytes / (1024.0 ** 3)
+        total_gb = total_bytes / (1024.0 ** 3)
+        print(
+            f"[depth_pro_2] Strict VRAM cap: {frac * 100.0:.0f}% "
+            f"({free_gb:.1f} GB free / {total_gb:.1f} GB total, swapping disabled)",
+            flush=True,
+        )
+        return free_gb, total_gb
+    except Exception:
+        return None, None
+
+
+def _is_oom_error(exc: BaseException) -> bool:
+    name = type(exc).__name__
+    msg = str(exc).lower()
+    return (
+        "OutOfMemoryError" in name
+        or "out of memory" in msg
+        or "mps backend out of memory" in msg
+        or "memory fraction" in msg
+    )
 
 
 def _load_rgba_and_white_rgb(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -140,12 +178,13 @@ def load_depth_pro2(model_name: str, progress_file: Optional[Path] = None):
         device = torch.device("mps")
     else:
         device = torch.device("cpu")
+    vram_info = _configure_strict_vram_limit(device)
     _write_progress(progress_file, 15, f"Loading {model_name} on {device}...")
     print(f"[depth_pro_2] Loading {model_name} on {device}...", flush=True)
     model, transform = depth_pro_2.create_model_and_transforms(model_name, device=device)
     model.eval()
     _write_progress(progress_file, 35, f"Model {model_name} ready on {device}")
-    return model, transform, device
+    return model, transform, device, vram_info
 
 
 def infer_and_save(
@@ -160,12 +199,30 @@ def infer_and_save(
     gamma: float,
     viz_path: Optional[Path] = None,
     emit_fov: bool = False,
+    max_size: int = 0,
 ) -> tuple[np.ndarray, Optional[float]]:
     import torch
 
     rgba, rgb, alpha = _load_rgba_and_white_rgb(input_path)
+    src_h, src_w = rgb.shape[:2]
+    infer_rgb = rgb
+    infer_alpha = alpha
+    if max_size > 0 and max(src_h, src_w) > max_size:
+        scale = max_size / float(max(src_h, src_w))
+        new_w = max(1, int(round(src_w * scale)))
+        new_h = max(1, int(round(src_h * scale)))
+        infer_rgb = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        infer_alpha = cv2.resize(alpha, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        print(
+            f"[depth_pro_2] Downscaled {src_w}x{src_h} -> {new_w}x{new_h} for inference",
+            flush=True,
+        )
+
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
     with torch.no_grad():
-        pred = model.infer(transform(rgb))
+        pred = model.infer(transform(infer_rgb))
     depth_m = pred["depth"].float().cpu().numpy()
 
     fov_y_deg: Optional[float] = None
@@ -174,7 +231,7 @@ def infer_and_save(
         try:
             f_val = float(f_px.item() if hasattr(f_px, "item") else f_px)
             if math.isfinite(f_val) and f_val > 1.0:
-                raw_fov = math.degrees(2.0 * math.atan((rgba.shape[0] * 0.5) / f_val))
+                raw_fov = math.degrees(2.0 * math.atan((infer_rgb.shape[0] * 0.5) / f_val))
                 fov_y_deg = max(16.0, min(82.0, raw_fov))
                 if emit_fov:
                     print(f"FOV_Y_DEG={fov_y_deg:.2f}", flush=True)
@@ -183,7 +240,7 @@ def infer_and_save(
 
     norm = depth_to_disparity_norm(
         depth_m=depth_m,
-        alpha=alpha,
+        alpha=infer_alpha,
         min_d=min_d,
         max_d=max_d,
         is_foreground=is_foreground,
@@ -198,7 +255,7 @@ def infer_and_save(
         cv2.imwrite(str(viz_path), gray)
 
     print(
-        f"[depth_pro_2] Saved {out_depth_path} ({rgba.shape[1]}x{rgba.shape[0]}, "
+        f"[depth_pro_2] Saved {out_depth_path} ({infer_rgb.shape[1]}x{infer_rgb.shape[0]}, "
         f"disparity [{min_d:.2f}, {max_d:.2f}]"
         f"{f', fov_y={fov_y_deg:.1f}°' if fov_y_deg is not None else ''})",
         flush=True,
@@ -218,87 +275,115 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, help="2-layer output directory")
     parser.add_argument("--viz-dir", type=Path, help="Optional directory for grayscale preview PNGs")
     parser.add_argument("--model", default="depthpro2-h", help="Depth Pro 2 model preset")
+    parser.add_argument(
+        "--max-size",
+        type=int,
+        default=0,
+        help="Optional max long-edge pixels for inference (0 = full resolution)",
+    )
     parser.add_argument("--progress-file", type=Path, help="Optional file receiving '<pct>|<stage>' updates")
     parser.add_argument("--download-only", action="store_true", help="Download/verify model weights and exit")
     args = parser.parse_args()
 
     _write_progress(args.progress_file, 5, f"Initializing Python & {args.model}...")
-    model, transform, device = load_depth_pro2(args.model, args.progress_file)
+    vram_info: tuple[Optional[float], Optional[float]] = (None, None)
+    try:
+        model, transform, device, vram_info = load_depth_pro2(args.model, args.progress_file)
 
-    if args.download_only:
-        _write_progress(args.progress_file, 100, f"Downloaded {args.model}")
-        print(f"[depth_pro_2] Model {args.model} ready.", flush=True)
-        return
+        if args.download_only:
+            _write_progress(args.progress_file, 100, f"Downloaded {args.model}")
+            print(f"[depth_pro_2] Model {args.model} ready.", flush=True)
+            return
 
-    if args.bg and args.fg and args.out_dir:
-        viz_bg = args.viz_dir / "bg_depth_viz.png" if args.viz_dir else None
-        viz_fg = args.viz_dir / "fg_depth_viz.png" if args.viz_dir else None
-        _write_progress(args.progress_file, 45, "Estimating background depth...")
-        infer_and_save(
-            model, transform, device,
-            args.bg, args.out_dir / "bg_depth.png",
-            min_d=0.04, max_d=0.72, is_foreground=False, gamma=0.80, viz_path=viz_bg, emit_fov=True,
-        )
-        _write_progress(args.progress_file, 75, "Estimating foreground character depth...")
-        infer_and_save(
-            model, transform, device,
-            args.fg, args.out_dir / "fg_depth.png",
-            min_d=0.75, max_d=0.97, is_foreground=True, gamma=1.0, viz_path=viz_fg, emit_fov=False,
-        )
-        _write_progress(args.progress_file, 100, "Complete")
-        return
+        if args.bg and args.fg and args.out_dir:
+            viz_bg = args.viz_dir / "bg_depth_viz.png" if args.viz_dir else None
+            viz_fg = args.viz_dir / "fg_depth_viz.png" if args.viz_dir else None
+            _write_progress(args.progress_file, 45, "Estimating background depth...")
+            infer_and_save(
+                model, transform, device,
+                args.bg, args.out_dir / "bg_depth.png",
+                min_d=0.04, max_d=0.72, is_foreground=False, gamma=0.80, viz_path=viz_bg, emit_fov=True,
+                max_size=args.max_size,
+            )
+            _write_progress(args.progress_file, 75, "Estimating foreground character depth...")
+            infer_and_save(
+                model, transform, device,
+                args.fg, args.out_dir / "fg_depth.png",
+                min_d=0.75, max_d=0.97, is_foreground=True, gamma=1.0, viz_path=viz_fg, emit_fov=False,
+                max_size=args.max_size,
+            )
+            _write_progress(args.progress_file, 100, "Complete")
+            return
 
-    if args.input and args.out_depth:
-        viz = args.viz_dir / f"{args.out_depth.stem}_viz.png" if args.viz_dir else None
-        _write_progress(args.progress_file, 50, "Estimating image depth...")
-        infer_and_save(
-            model, transform, device,
-            args.input, args.out_depth,
-            min_d=0.04, max_d=0.96, is_foreground=args.foreground, gamma=0.85, viz_path=viz, emit_fov=True,
-        )
-        _write_progress(args.progress_file, 100, "Complete")
-        return
+        if args.input and args.out_depth:
+            viz = args.viz_dir / f"{args.out_depth.stem}_viz.png" if args.viz_dir else None
+            _write_progress(args.progress_file, 50, "Estimating image depth...")
+            infer_and_save(
+                model, transform, device,
+                args.input, args.out_depth,
+                min_d=0.04, max_d=0.96, is_foreground=args.foreground, gamma=0.85, viz_path=viz, emit_fov=True,
+                max_size=args.max_size,
+            )
+            _write_progress(args.progress_file, 100, "Complete")
+            return
 
-    if args.positional_input and args.positional_out:
-        out_dir = args.positional_out
-        out_dir.mkdir(parents=True, exist_ok=True)
-        rgba, fov_y_deg = infer_and_save(
-            model, transform, device,
-            args.positional_input, out_dir / "depth.png",
-            min_d=0.04, max_d=0.96, is_foreground=True, gamma=0.85, emit_fov=True,
-        )
-        Image.fromarray(rgba, mode="RGBA").save(out_dir / "color.png")
-        manifest = {
-            "name": args.positional_input.stem,
-            "layers": [
-                {
-                    "name": "Layer 0",
-                    "color_path": "color.png",
-                    "depth_path": "depth.png",
-                    "encoding": "kantai_rg16",
-                    "is_foreground": bool(np.any(rgba[..., 3] < 250)),
-                    "depth_scale": 1.0,
-                    "z_offset": 0.0,
-                }
-            ],
-            "params": {
-                "tech": "mip_splat",
-                "projection": "perspective",
-                "infill": "diffusion",
-                "display_mode": "color",
-                "strength": 0.055,
-                "focus": 0.50,
-                "zoom": 1.0,
-                "splat_scale": 1.0,
-                "fov_deg": round(fov_y_deg, 2) if fov_y_deg is not None else 38.0,
-                "dof_strength": 0.35,
-                "breathing": 0.15,
-                "target_fps": 30,
-            },
-        }
-        (out_dir / "scene.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        print(f"[depth_pro_2] Exported .pr2 scene bundle to {out_dir}", flush=True)
-        return
+        if args.positional_input and args.positional_out:
+            out_dir = args.positional_out
+            out_dir.mkdir(parents=True, exist_ok=True)
+            rgba, fov_y_deg = infer_and_save(
+                model, transform, device,
+                args.positional_input, out_dir / "depth.png",
+                min_d=0.04, max_d=0.96, is_foreground=True, gamma=0.85, emit_fov=True,
+                max_size=args.max_size,
+            )
+            Image.fromarray(rgba, mode="RGBA").save(out_dir / "color.png")
+            manifest = {
+                "name": args.positional_input.stem,
+                "layers": [
+                    {
+                        "name": "Layer 0",
+                        "color_path": "color.png",
+                        "depth_path": "depth.png",
+                        "encoding": "kantai_rg16",
+                        "is_foreground": bool(np.any(rgba[..., 3] < 250)),
+                        "depth_scale": 1.0,
+                        "z_offset": 0.0,
+                    }
+                ],
+                "params": {
+                    "tech": "mip_splat",
+                    "projection": "perspective",
+                    "infill": "diffusion",
+                    "display_mode": "color",
+                    "strength": 0.055,
+                    "focus": 0.50,
+                    "zoom": 1.0,
+                    "splat_scale": 1.0,
+                    "fov_deg": round(fov_y_deg, 2) if fov_y_deg is not None else 38.0,
+                    "dof_strength": 0.35,
+                    "breathing": 0.15,
+                    "target_fps": 30,
+                },
+            }
+            (out_dir / "scene.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            print(f"[depth_pro_2] Exported .pr2 scene bundle to {out_dir}", flush=True)
+            return
+    except Exception as exc:
+        if _is_oom_error(exc):
+            free_gb, total_gb = vram_info
+            if free_gb is not None and total_gb is not None:
+                mem_detail = f" ({free_gb:.1f} GB free / {total_gb:.1f} GB total)"
+            else:
+                mem_detail = ""
+            user_msg = (
+                f"Not enough GPU VRAM for {args.model}{mem_detail}. "
+                "VRAM swapping is disabled to keep your system responsive. "
+                "Switch to a smaller Depth Pro 2 weight in Settings or open a lower image resolution."
+            )
+            _write_progress(args.progress_file, 0, "Out of GPU VRAM")
+            print(f"PR2_USER_ERROR: {user_msg}", file=sys.stderr, flush=True)
+            sys.exit(2)
+        raise
 
     parser.error("Provide --input/--out-depth, --bg/--fg/--out-dir, or positional input output_dir")
 

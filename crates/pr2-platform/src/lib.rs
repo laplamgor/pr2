@@ -41,12 +41,14 @@ pub trait DesktopHost: HasWindowHandle + HasDisplayHandle {
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::{MacDesktopHost as PlatformDesktopHost, primary_refresh_rate_hz};
+pub use macos::{
+    MacDesktopHost as PlatformDesktopHost, primary_refresh_rate_hz, primary_screen_size,
+};
 
 #[cfg(target_os = "windows")]
 pub mod windows;
 #[cfg(target_os = "windows")]
-pub use windows::Win11DesktopHost as PlatformDesktopHost;
+pub use windows::{Win11DesktopHost as PlatformDesktopHost, primary_screen_size};
 #[cfg(target_os = "windows")]
 pub fn primary_refresh_rate_hz() -> u32 {
     60

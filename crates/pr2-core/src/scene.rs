@@ -516,6 +516,41 @@ fn detect_depth_encoding(img: &DynamicImage) -> DepthEncoding {
     }
 }
 
+/// Center-aligned bilinear resize for decoded `[0.0, 1.0]` depth buffers.
+/// Avoids RG16 byte-wrap sawtooth artifacts when upscaling Kantai3D-encoded depth maps.
+fn resize_depth_f32_bilinear(src: &[f32], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<f32> {
+    let sw_i = sw.max(1) as usize;
+    let sh_i = sh.max(1) as usize;
+    let dw_i = dw.max(1) as usize;
+    let dh_i = dh.max(1) as usize;
+    let mut dst = vec![0.0f32; dw_i * dh_i];
+    let scale_x = sw_i as f32 / dw_i as f32;
+    let scale_y = sh_i as f32 / dh_i as f32;
+
+    for y in 0..dh_i {
+        let sy = ((y as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh_i - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(sh_i - 1);
+        let ty = sy - y0 as f32;
+        let row0 = y0 * sw_i;
+        let row1 = y1 * sw_i;
+        for x in 0..dw_i {
+            let sx = ((x as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw_i - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(sw_i - 1);
+            let tx = sx - x0 as f32;
+            let v00 = src[row0 + x0];
+            let v10 = src[row0 + x1];
+            let v01 = src[row1 + x0];
+            let v11 = src[row1 + x1];
+            let top = v00 + (v10 - v00) * tx;
+            let bot = v01 + (v11 - v01) * tx;
+            dst[y * dw_i + x] = (top + (bot - top) * ty).clamp(0.0, 1.0);
+        }
+    }
+    dst
+}
+
 /// Load a color + depth image pair from disk and resize depth if dimensions differ.
 pub fn load_layer_pair(
     name: impl Into<String>,
@@ -531,13 +566,10 @@ pub fn load_layer_pair(
 
     let depth_raw = image::open(depth_path)
         .with_context(|| format!("Failed to open depth image: {}", depth_path.display()))?;
-    let (dw, dh, depth_f32) = if depth_raw.dimensions() != (cw, ch) {
-        let resized = depth_raw.resize_exact(cw, ch, image::imageops::FilterType::Triangle);
-        decode_depth_image(&resized, encoding)
-    } else {
-        decode_depth_image(&depth_raw, encoding)
-    };
-    debug_assert_eq!((dw, dh), (cw, ch));
+    let (dw, dh, mut depth_f32) = decode_depth_image(&depth_raw, encoding);
+    if (dw, dh) != (cw, ch) {
+        depth_f32 = resize_depth_f32_bilinear(&depth_f32, dw, dh, cw, ch);
+    }
 
     Ok(LayerAsset::from_raw(
         name,
@@ -908,5 +940,23 @@ mod tests {
             estimated_fov_deg: None,
         };
         assert!(!scene.has_real_depth());
+    }
+
+    #[test]
+    fn bilinear_depth_resize_is_monotonic_across_rg16_byte_boundary() {
+        // Values straddling the 0x00FF -> 0x0100 RG16 boundary must stay smooth in f32 space.
+        let src = vec![250.0 / 65535.0, 260.0 / 65535.0, 250.0 / 65535.0, 260.0 / 65535.0];
+        let out = resize_depth_f32_bilinear(&src, 2, 2, 8, 2);
+        assert_eq!(out.len(), 16);
+        assert!((out[0] - src[0]).abs() < 1e-6);
+        assert!((out[7] - src[1]).abs() < 1e-6);
+        for pair in out[..8].windows(2) {
+            assert!(
+                pair[1] + 1e-6 >= pair[0],
+                "depth dipped across RG16 boundary: {} -> {}",
+                pair[0],
+                pair[1]
+            );
+        }
     }
 }

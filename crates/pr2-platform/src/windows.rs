@@ -31,6 +31,17 @@ pub struct Win11DesktopHost {
     height: u32,
 }
 
+/// Primary monitor physical pixel dimensions `(width, height)`.
+pub fn primary_screen_size() -> (u32, u32) {
+    let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    if w > 0 && h > 0 {
+        (w as u32, h as u32)
+    } else {
+        (1920, 1080)
+    }
+}
+
 impl Win11DesktopHost {
     pub fn new() -> Result<Self> {
         unsafe {
