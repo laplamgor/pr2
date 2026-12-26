@@ -131,6 +131,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let rgb = select(rgb_lin, linear_to_srgb(rgb_lin), resolve_u.encode_srgb == 1u);
+    var rgb = rgb_lin;
+    if (resolve_u.encode_srgb == 1u) {
+        rgb = linear_to_srgb(rgb_lin);
+    }
     return vec4<f32>(rgb * center.a, center.a);
 }

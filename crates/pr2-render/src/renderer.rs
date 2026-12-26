@@ -1,5 +1,8 @@
-use crate::mesh_builder::{MeshVertex, build_surface_mesh};
-use crate::splat_builder::{GaussianSplat, build_cliff_and_infill_splats, build_layer_splats};
+use crate::mesh_builder::{MeshVertex, build_surface_mesh, build_surface_mesh_with_grid};
+use crate::splat_builder::{
+    GaussianSplat, build_cliff_and_infill_splats, build_cliff_and_infill_splats_with_grid,
+    build_layer_splats,
+};
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use pr2_core::{
@@ -102,6 +105,7 @@ pub struct Pr2Renderer {
     pub scene_name: String,
     pub total_splats: usize,
     pub total_cliff_splats: usize,
+    pub total_mesh_triangles: usize,
     pub uploaded_infill: InfillMode,
     pub uploaded_ai_infill: bool,
 }
@@ -248,7 +252,14 @@ impl Pr2Renderer {
             fragment: Some(wgpu::FragmentState {
                 module: &splat_shader,
                 entry_point: Some("fs_depth"),
-                targets: &[],
+                // Empty color write mask lets splat_depth_pipeline share the
+                // Rgba16Float render pass with mesh_pipeline & splat_accum_pipeline
+                // (avoids expensive TBDR tile-memory flush/reload on Apple Silicon).
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::empty(),
+                })],
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState::default(),
@@ -490,6 +501,7 @@ impl Pr2Renderer {
             scene_name: String::new(),
             total_splats: 0,
             total_cliff_splats: 0,
+            total_mesh_triangles: 0,
             uploaded_infill: InfillMode::Diffusion,
             uploaded_ai_infill: false,
         }
@@ -506,6 +518,7 @@ impl Pr2Renderer {
         self.layers.clear();
         self.total_splats = 0;
         self.total_cliff_splats = 0;
+        self.total_mesh_triangles = 0;
         self.scene_name = scene.name.clone();
         self.uploaded_infill = infill;
         self.uploaded_ai_infill = ai_infill;
@@ -518,10 +531,12 @@ impl Pr2Renderer {
         let use_ai = ai_infill && scene.ai_backfill.is_some();
         if use_ai {
             if let Some(backfill) = &scene.ai_backfill {
-                let gpu_backfill = self.upload_layer(device, queue, &backfill.layer, infill);
+                let gpu_backfill =
+                    self.upload_layer_with_opts(device, queue, &backfill.layer, infill, true);
                 self.total_splats += gpu_backfill.splat_count as usize;
                 if let Some(ref h) = gpu_backfill.hybrid {
                     self.total_cliff_splats += h.cliff_splat_count as usize;
+                    self.total_mesh_triangles += (h.index_count / 3) as usize;
                 }
                 self.layers.push(gpu_backfill);
             }
@@ -529,10 +544,12 @@ impl Pr2Renderer {
 
         let front_infill = if use_ai { InfillMode::Off } else { infill };
         for layer in &scene.layers {
-            let gpu_layer = self.upload_layer(device, queue, layer, front_infill);
+            let gpu_layer =
+                self.upload_layer_with_opts(device, queue, layer, front_infill, false);
             self.total_splats += gpu_layer.splat_count as usize;
             if let Some(ref h) = gpu_layer.hybrid {
                 self.total_cliff_splats += h.cliff_splat_count as usize;
+                self.total_mesh_triangles += (h.index_count / 3) as usize;
             }
             self.layers.push(gpu_layer);
         }
@@ -611,20 +628,30 @@ impl Pr2Renderer {
         (project_bg, draw_bg, count)
     }
 
-    fn upload_layer(
+    fn upload_layer_with_opts(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layer: &LayerAsset,
         infill: InfillMode,
+        is_backfill: bool,
     ) -> GpuLayer {
         let device_max = ((device.limits().max_storage_buffer_binding_size as usize)
             / std::mem::size_of::<GaussianSplat>())
         .max(1);
-        let splats = build_layer_splats(layer, device_max.min(1_600_000), infill);
+        let splat_cap = if is_backfill { 400_000 } else { 1_600_000 };
+        let splats = build_layer_splats(layer, device_max.min(splat_cap), infill);
         let hybrid_data = if layer.width >= 2 && layer.height >= 2 {
-            let (verts, indices) = build_surface_mesh(layer);
-            let cliff_splats = build_cliff_and_infill_splats(layer, infill);
+            // Smooth AI backfill plate uses a lightweight 160×90 mesh grid.
+            let (verts, indices, cliff_splats) = if is_backfill {
+                let (v, i) = build_surface_mesh_with_grid(layer, 160, 90);
+                let c = build_cliff_and_infill_splats_with_grid(layer, infill, 160, 90);
+                (v, i, c)
+            } else {
+                let (v, i) = build_surface_mesh(layer);
+                let c = build_cliff_and_infill_splats(layer, infill);
+                (v, i, c)
+            };
             Some((layer, queue, verts, indices, cliff_splats))
         } else {
             None
@@ -946,10 +973,22 @@ impl Pr2Renderer {
             if use_hybrid {
                 let h = layer.hybrid.as_ref().unwrap();
 
-                // Pass 0: Adaptive Textured Surface Mesh (~1× overdraw, Early-Z, crisp CG).
+                // Compute Prepass FIRST (outside the render pass) to project cliff & infill splats.
+                if h.cliff_splat_count > 0 {
+                    let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("pr2_cliff_project_pass"),
+                        timestamp_writes: None,
+                    });
+                    cpass.set_pipeline(&self.splat_project_pipeline);
+                    cpass.set_bind_group(0, &h.cliff_project_bg, &[]);
+                    cpass.dispatch_workgroups(h.cliff_splat_count.div_ceil(64), 1, 1);
+                }
+
+                // Single fused TBDR render pass: Mesh + Cliff Depth + Cliff Accum
+                // (avoids 2 full-screen Rgba16Float+Depth32Float tile flushes/reloads per layer).
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("pr2_mesh_pass"),
+                        label: Some("pr2_hybrid_layer_pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &scratch.accum_view,
                             resolve_target: None,
@@ -977,67 +1016,11 @@ impl Pr2Renderer {
                         pass.set_index_buffer(h.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                         pass.draw_indexed(0..h.index_count, 0, 0..1);
                     }
-                }
-
-                if h.cliff_splat_count > 0 {
-                    // Compute Prepass: project ONLY cliff & infill splats (10×–25× fewer!)
-                    {
-                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("pr2_cliff_project_pass"),
-                            timestamp_writes: None,
-                        });
-                        cpass.set_pipeline(&self.splat_project_pipeline);
-                        cpass.set_bind_group(0, &h.cliff_project_bg, &[]);
-                        cpass.dispatch_workgroups(h.cliff_splat_count.div_ceil(64), 1, 1);
-                    }
-                    // Pass 1: Depth prepass for cliff/infill splats (Load existing mesh depth!)
-                    {
-                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("pr2_cliff_depth_pass"),
-                            color_attachments: &[],
-                            depth_stencil_attachment: Some(
-                                wgpu::RenderPassDepthStencilAttachment {
-                                    view: &scratch.depth_view,
-                                    depth_ops: Some(wgpu::Operations {
-                                        load: wgpu::LoadOp::Load,
-                                        store: wgpu::StoreOp::Store,
-                                    }),
-                                    stencil_ops: None,
-                                },
-                            ),
-                            timestamp_writes: None,
-                            occlusion_query_set: None,
-                        });
+                    if h.cliff_splat_count > 0 {
                         pass.set_pipeline(&self.splat_depth_pipeline);
                         pass.set_bind_group(0, &h.cliff_draw_bg, &[]);
                         pass.draw(0..6, 0..h.cliff_splat_count);
-                    }
-                    // Pass 2: Accumulate cliff/infill splats over/behind mesh (Load existing color!)
-                    {
-                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("pr2_cliff_accum_pass"),
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &scratch.accum_view,
-                                resolve_target: None,
-                                depth_slice: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Load,
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            })],
-                            depth_stencil_attachment: Some(
-                                wgpu::RenderPassDepthStencilAttachment {
-                                    view: &scratch.depth_view,
-                                    depth_ops: Some(wgpu::Operations {
-                                        load: wgpu::LoadOp::Load,
-                                        store: wgpu::StoreOp::Store,
-                                    }),
-                                    stencil_ops: None,
-                                },
-                            ),
-                            timestamp_writes: None,
-                            occlusion_query_set: None,
-                        });
+
                         pass.set_pipeline(&self.splat_accum_pipeline);
                         pass.set_bind_group(0, &h.cliff_draw_bg, &[]);
                         pass.draw(0..6, 0..h.cliff_splat_count);
@@ -1057,30 +1040,10 @@ impl Pr2Renderer {
                     cpass.set_bind_group(0, &layer.project_bg, &[]);
                     cpass.dispatch_workgroups(layer.splat_count.div_ceil(64), 1, 1);
                 }
-                // Pass 1: Hardware Depth32Float prepass
+                // Single fused TBDR render pass: Depth prepass + Normalized additive accum
                 {
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("pr2_splat_depth_pass"),
-                        color_attachments: &[],
-                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                            view: &scratch.depth_view,
-                            depth_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(1.0),
-                                store: wgpu::StoreOp::Store,
-                            }),
-                            stencil_ops: None,
-                        }),
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                    });
-                    pass.set_pipeline(&self.splat_depth_pipeline);
-                    pass.set_bind_group(0, &layer.splat_draw_bg, &[]);
-                    pass.draw(0..6, 0..layer.splat_count);
-                }
-                // Pass 2: Normalized additive accumulation into Rgba16Float
-                {
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("pr2_splat_accum_pass"),
+                        label: Some("pr2_splat_layer_pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &scratch.accum_view,
                             resolve_target: None,
@@ -1093,7 +1056,7 @@ impl Pr2Renderer {
                         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                             view: &scratch.depth_view,
                             depth_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
+                                load: wgpu::LoadOp::Clear(1.0),
                                 // Must Store so Pass 3 resolve can read Depth32Float on TBDR Metal!
                                 store: wgpu::StoreOp::Store,
                             }),
@@ -1102,6 +1065,10 @@ impl Pr2Renderer {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
+                    pass.set_pipeline(&self.splat_depth_pipeline);
+                    pass.set_bind_group(0, &layer.splat_draw_bg, &[]);
+                    pass.draw(0..6, 0..layer.splat_count);
+
                     pass.set_pipeline(&self.splat_accum_pipeline);
                     pass.set_bind_group(0, &layer.splat_draw_bg, &[]);
                     pass.draw(0..6, 0..layer.splat_count);
@@ -1142,8 +1109,10 @@ impl Pr2Renderer {
 pub struct GpuVerifyReport {
     pub adapter_name: String,
     pub backend: String,
+    pub render_size: (u32, u32),
     pub splat_count: usize,
     pub cliff_splat_count: usize,
+    pub mesh_triangles: usize,
     pub mesh_zero_ms: f64,
     pub mesh_tilted_ms: f64,
     pub ewa_tilted_ms: f64,
@@ -1212,6 +1181,19 @@ fn readback_rgba(
 
 /// Headless GPU smoke test + visual verification suite (`pr2-daemon --verify-gpu`).
 pub fn verify_gpu_pipelines() -> Result<GpuVerifyReport> {
+    let scene = build_demo_scene();
+    let w = scene.layers[0].width;
+    let h = scene.layers[0].height;
+    verify_gpu_pipelines_for_scene(&scene, w, h, InfillMode::Diffusion)
+}
+
+/// Steady-state GPU benchmark & verification for an arbitrary scene, viewport size, and infill mode.
+pub fn verify_gpu_pipelines_for_scene(
+    scene: &SceneAsset,
+    width: u32,
+    height: u32,
+    infill: InfillMode,
+) -> Result<GpuVerifyReport> {
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::LowPower,
@@ -1226,9 +1208,6 @@ pub fn verify_gpu_pipelines() -> Result<GpuVerifyReport> {
         ..Default::default()
     }))?;
 
-    let scene = build_demo_scene();
-    let width = scene.layers[0].width;
-    let height = scene.layers[0].height;
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
 
     let tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -1248,8 +1227,11 @@ pub fn verify_gpu_pipelines() -> Result<GpuVerifyReport> {
     let view = tex.create_view(&Default::default());
 
     let mut renderer = Pr2Renderer::new(&device, format);
-    renderer.upload_scene(&device, &queue, &scene, InfillMode::Diffusion, false);
-    let base_params = RenderParams::default();
+    renderer.upload_scene(&device, &queue, scene, infill, false);
+    let base_params = RenderParams {
+        infill,
+        ..RenderParams::default()
+    };
     let save_dir = std::env::var_os("PR2_SAVE_VERIFY_DIR");
 
     let mut render_and_save =
@@ -1259,17 +1241,33 @@ pub fn verify_gpu_pipelines() -> Result<GpuVerifyReport> {
          filename: &str|
          -> Result<(f64, Vec<u8>)> {
             renderer.prepare_with_device(&device, &queue, (width, height), offset, fc, &params);
+            // Warmup 2 frames so shader compilation/caches don't skew timing.
+            for _ in 0..2 {
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("pr2_verify_warmup"),
+                });
+                renderer.render_scene(&mut encoder, &view, None, true);
+                queue.submit(Some(encoder.finish()));
+                let _ = device.poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                });
+            }
+            // Average 10 steady-state frames.
+            const ITERS: usize = 10;
             let t0 = Instant::now();
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("pr2_verify_encoder"),
-            });
-            renderer.render_scene(&mut encoder, &view, None, true);
-            queue.submit(Some(encoder.finish()));
-            let _ = device.poll(wgpu::PollType::Wait {
-                submission_index: None,
-                timeout: None,
-            });
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            for _ in 0..ITERS {
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("pr2_verify_encoder"),
+                });
+                renderer.render_scene(&mut encoder, &view, None, true);
+                queue.submit(Some(encoder.finish()));
+                let _ = device.poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                });
+            }
+            let ms = (t0.elapsed().as_secs_f64() * 1000.0) / ITERS as f64;
             let px = readback_rgba(&device, &queue, &tex, width, height)?;
             if let Some(ref d) = save_dir {
                 if let Some(img) = image::RgbaImage::from_raw(width, height, px.clone()) {
@@ -1364,8 +1362,10 @@ pub fn verify_gpu_pipelines() -> Result<GpuVerifyReport> {
     Ok(GpuVerifyReport {
         adapter_name: info.name,
         backend: format!("{:?}", info.backend),
+        render_size: (width, height),
         splat_count: renderer.total_splats,
         cliff_splat_count: renderer.total_cliff_splats,
+        mesh_triangles: renderer.total_mesh_triangles,
         mesh_zero_ms,
         mesh_tilted_ms,
         ewa_tilted_ms,

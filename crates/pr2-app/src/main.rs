@@ -31,8 +31,33 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+// Lock-free handoff for high-frequency macOS cursor moves (250–1000 Hz):
+// storing the latest point directly avoids triggering a full iced
+// update()->view()->layout() rebuild on every raw mouse event in Wallpaper mode.
+static LATEST_CURSOR: AtomicU64 = AtomicU64::new(0);
+static CURSOR_HAS_VALUE: AtomicBool = AtomicBool::new(false);
+static WANT_CURSOR_MSG: AtomicBool = AtomicBool::new(true);
+
+#[inline]
+fn store_latest_cursor(pt: iced::Point) {
+    let packed = ((pt.x.to_bits() as u64) << 32) | (pt.y.to_bits() as u64);
+    LATEST_CURSOR.store(packed, Ordering::Relaxed);
+    CURSOR_HAS_VALUE.store(true, Ordering::Release);
+}
+
+#[inline]
+fn load_latest_cursor() -> Option<iced::Point> {
+    if !CURSOR_HAS_VALUE.load(Ordering::Acquire) {
+        return None;
+    }
+    let packed = LATEST_CURSOR.load(Ordering::Relaxed);
+    let x = f32::from_bits((packed >> 32) as u32);
+    let y = f32::from_bits(packed as u32);
+    Some(iced::Point::new(x, y))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavPage {
@@ -887,10 +912,6 @@ impl Pr2App {
                 let nx = (pt.x / w) * 2.0 - 1.0;
                 let ny = (pt.y / h) * 2.0 - 1.0;
                 self.camera.set_target(nx, ny);
-                let now = Instant::now();
-                let dt = now.duration_since(self.last_tick).as_secs_f32().min(0.05);
-                self.last_tick = now;
-                self.camera.step(dt, self.params.breathing);
                 Task::none()
             }
             Message::MousePressed(btn) => {
@@ -900,7 +921,7 @@ impl Pr2App {
                     } else if self.params.camera_mode == CameraMode::Wallpaper
                         && btn == iced::mouse::Button::Left
                     {
-                        if let Some(pt) = self.last_cursor {
+                        if let Some(pt) = load_latest_cursor().or(self.last_cursor) {
                             let (win_w, win_h) = (self.win_size.0.max(1.0), self.win_size.1.max(1.0));
                             let canvas_aspect = win_w / win_h;
                             let tex_aspect = self
@@ -967,6 +988,15 @@ impl Pr2App {
                             self.free_cam.fly(fwd, right, up, dt);
                         }
                     } else {
+                        if self.params.camera_mode == CameraMode::Wallpaper {
+                            if let Some(pt) = load_latest_cursor() {
+                                self.last_cursor = Some(pt);
+                                let (w, h) = self.win_size;
+                                let nx = (pt.x / w) * 2.0 - 1.0;
+                                let ny = (pt.y / h) * 2.0 - 1.0;
+                                self.camera.set_target(nx, ny);
+                            }
+                        }
                         self.camera.step(dt, self.params.breathing);
                     }
                     let df = self.target_focus - self.params.focus;
@@ -2146,13 +2176,38 @@ impl Pr2App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
+        let frames_active = self.nav == NavPage::Studio
+            && self.params.camera_mode != CameraMode::Original2D
+            && ((self.params.camera_mode == CameraMode::Free3D && !self.held_keys.is_empty())
+                || self.params.breathing > 0.001
+                || !self.camera.is_settled(self.params.breathing)
+                || (self.target_focus - self.params.focus).abs() > 1e-4);
+        let uncapped_active = self.nav == NavPage::Studio && self.params.target_fps >= 9999;
+
+        // Only forward raw CursorMoved events as iced Messages when dragging in
+        // Free3D or when Wallpaper mode is idle (so the first move wakes frames()).
+        // While Wallpaper mode is animating, Tick consumes LATEST_CURSOR once per VSync.
+        let want_cursor = (self.nav == NavPage::Studio
+            && self.params.camera_mode == CameraMode::Free3D
+            && self.drag_button.is_some())
+            || (self.nav == NavPage::Studio
+                && self.params.camera_mode == CameraMode::Wallpaper
+                && !frames_active
+                && !uncapped_active);
+        WANT_CURSOR_MSG.store(want_cursor, Ordering::Relaxed);
+
         let events = iced::event::listen_with(|event, status, _id| {
             if status == iced::event::Status::Captured {
                 return None;
             }
             match event {
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
-                    Some(Message::CursorMoved(position))
+                    store_latest_cursor(position);
+                    if WANT_CURSOR_MSG.load(Ordering::Relaxed) {
+                        Some(Message::CursorMoved(position))
+                    } else {
+                        None
+                    }
                 }
                 iced::Event::Mouse(iced::mouse::Event::ButtonPressed(btn)) => {
                     Some(Message::MousePressed(btn))
@@ -2180,18 +2235,12 @@ impl Pr2App {
         });
         let tick = if self.depth_pro2_running || self.inpaint_running || self.downloading_model.is_some() {
             iced::time::every(Duration::from_millis(80)).map(Message::Tick)
-        } else if self.nav == NavPage::Studio && self.params.target_fps >= 9999 {
+        } else if uncapped_active {
             iced::time::every(Duration::from_millis(1)).map(Message::Tick)
-        } else if self.nav == NavPage::Studio
-            && self.params.camera_mode != CameraMode::Original2D
-            && ((self.params.camera_mode == CameraMode::Free3D && !self.held_keys.is_empty())
-                || self.params.breathing > 0.001
-                || !self.camera.is_settled(self.params.breathing)
-                || (self.target_focus - self.params.focus).abs() > 1e-4)
-        {
-            let hz = pr2_platform::primary_refresh_rate_hz().max(60);
-            let frame_ms = (1000 / hz).max(4) as u64;
-            iced::time::every(Duration::from_millis(frame_ms)).map(Message::Tick)
+        } else if frames_active {
+            // Lock redraws directly to macOS DisplayLink / Metal VSync instead of
+            // an unsynchronized wall-clock timer that drifts and drops frames.
+            iced::window::frames().map(Message::Tick)
         } else {
             Subscription::none()
         };

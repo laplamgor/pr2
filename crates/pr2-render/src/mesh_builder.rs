@@ -8,16 +8,17 @@ pub struct MeshVertex {
     pub uv_depth: [f32; 4], // [u, v, raw_depth, 0.0]
 }
 
-/// High-resolution base grid (~2.5 px per quad on 1600×900).
+/// High-resolution base grid (~2.5 px per quad on 1600×900; ~4 px on 2500×1777).
+/// Keeps skipped cliff micro-quads tiny around intricate edges (leaves, feathers, beads).
 pub const MESH_GRID_X: usize = 640;
 pub const MESH_GRID_Y: usize = 360;
 
 /// Strict depth cliff threshold for base 640×360 quads.
-/// Subdivided 2×2 micro-quads use half this (`0.014`) so depth ramps never form spikes.
-pub const MESH_CLIFF_DELTA: f32 = 0.028;
+/// Subdivided 2×2 micro-quads use half this (`0.018`) so depth ramps never form spikes.
+pub const MESH_CLIFF_DELTA: f32 = 0.036;
 
 /// Tight 3×3 neighborhood range above which a pixel is masked as part of a depth cliff.
-pub const CLIFF_MASK_RANGE: f32 = 0.032;
+pub const CLIFF_MASK_RANGE: f32 = 0.042;
 
 /// Compute a smooth depth buffer (tight 3×3 cliff-only snap) plus a binary cliff-slope mask.
 pub fn prepare_smooth_mesh_depth(raw: &[f32], w: usize, h: usize) -> (Vec<f32>, Vec<bool>) {
@@ -112,6 +113,16 @@ pub(crate) fn quad_is_valid(
 /// Any quad touching a cliff pixel or exceeding `MESH_CLIFF_DELTA` is subdivided 2×2
 /// with a tighter threshold (`0.014`); cliff seams are never bridged into spikes.
 pub fn build_surface_mesh(layer: &LayerAsset) -> (Vec<MeshVertex>, Vec<u32>) {
+    build_surface_mesh_with_grid(layer, MESH_GRID_X, MESH_GRID_Y)
+}
+
+/// Same as `build_surface_mesh`, using a custom maximum grid resolution (e.g. lighter
+/// `160×90` grid for the smooth AI backfill plate).
+pub fn build_surface_mesh_with_grid(
+    layer: &LayerAsset,
+    max_gx: usize,
+    max_gy: usize,
+) -> (Vec<MeshVertex>, Vec<u32>) {
     let w = layer.width as usize;
     let h = layer.height as usize;
     if w < 2 || h < 2 {
@@ -127,8 +138,8 @@ pub fn build_surface_mesh(layer: &LayerAsset) -> (Vec<MeshVertex>, Vec<u32>) {
         )
     };
 
-    let gx = MESH_GRID_X.min(w - 1).max(1);
-    let gy = ((gx * h) / w).clamp(1, MESH_GRID_Y).min(h - 1);
+    let gx = max_gx.min(w - 1).max(1);
+    let gy = ((gx * h) / w).clamp(1, max_gy).min(h - 1);
 
     let mut verts = Vec::with_capacity((gx + 1) * (gy + 1) + 4096);
     let mut depths = Vec::with_capacity((gx + 1) * (gy + 1));
@@ -153,70 +164,111 @@ pub fn build_surface_mesh(layer: &LayerAsset) -> (Vec<MeshVertex>, Vec<u32>) {
     let inv_gy = 1.0 / gy as f32;
     let sub_delta = MESH_CLIFF_DELTA * 0.5;
 
-    for iy in 0..gy {
-        let v0 = iy as f32 * inv_gy;
-        let v1 = (iy + 1) as f32 * inv_gy;
-        let vm = 0.5 * (v0 + v1);
-        for ix in 0..gx {
-            let i00 = iy * row_stride + ix;
-            let i10 = i00 + 1;
-            let i01 = i00 + row_stride;
-            let i11 = i01 + 1;
-
-            let (d00, d10, d01, d11) = (depths[i00], depths[i10], depths[i01], depths[i11]);
-            let (c00, c10, c01, c11) = (cliffs[i00], cliffs[i10], cliffs[i01], cliffs[i11]);
-
-            if quad_is_valid(d00, d10, d01, d11, c00, c10, c01, c11, MESH_CLIFF_DELTA) {
-                let a = i00 as u32;
-                let b = i10 as u32;
-                let c = i01 as u32;
-                let d = i11 as u32;
-                indices.extend_from_slice(&[a, c, b, b, c, d]);
-            } else if layer.has_real_depth {
-                let u0 = ix as f32 * inv_gx;
-                let u1 = (ix + 1) as f32 * inv_gx;
-                let um = 0.5 * (u0 + u1);
-
-                let dm0 = sample_bilinear(&depth_buf, w, h, um, v0);
-                let dm1 = sample_bilinear(&depth_buf, w, h, um, v1);
-                let d0m = sample_bilinear(&depth_buf, w, h, u0, vm);
-                let d1m = sample_bilinear(&depth_buf, w, h, u1, vm);
-                let dmm = sample_bilinear(&depth_buf, w, h, um, vm);
-
-                let cm0 = sample_cliff(&cliff_mask, w, h, um, v0);
-                let cm1 = sample_cliff(&cliff_mask, w, h, um, v1);
-                let c0m = sample_cliff(&cliff_mask, w, h, u0, vm);
-                let c1m = sample_cliff(&cliff_mask, w, h, u1, vm);
-                let cmm = sample_cliff(&cliff_mask, w, h, um, vm);
-
-                let ok0 = quad_is_valid(d00, dm0, d0m, dmm, c00, cm0, c0m, cmm, sub_delta);
-                let ok1 = quad_is_valid(dm0, d10, dmm, d1m, cm0, c10, cmm, c1m, sub_delta);
-                let ok2 = quad_is_valid(d0m, dmm, d01, dm1, c0m, cmm, c01, cm1, sub_delta);
-                let ok3 = quad_is_valid(dmm, d1m, dm1, d11, cmm, c1m, cm1, c11, sub_delta);
-                if !(ok0 || ok1 || ok2 || ok3) {
+    for iy_blk in (0..gy).step_by(2) {
+        for ix_blk in (0..gx).step_by(2) {
+            // Merge flat 2×2 blocks of smooth quads into a single quad (2 tris instead of 8).
+            if ix_blk + 1 < gx && iy_blk + 1 < gy {
+                let mut block_clean = true;
+                let mut d_min = f32::MAX;
+                let mut d_max = f32::MIN;
+                'blk: for oy in 0..=2 {
+                    let row = (iy_blk + oy) * row_stride;
+                    for ox in 0..=2 {
+                        let idx = row + ix_blk + ox;
+                        if cliffs[idx] {
+                            block_clean = false;
+                            break 'blk;
+                        }
+                        let d = depths[idx];
+                        if d < d_min {
+                            d_min = d;
+                        }
+                        if d > d_max {
+                            d_max = d;
+                        }
+                    }
+                }
+                if block_clean && (d_max - d_min) <= 0.012 {
+                    let a = (iy_blk * row_stride + ix_blk) as u32;
+                    let b = (iy_blk * row_stride + ix_blk + 2) as u32;
+                    let c = ((iy_blk + 2) * row_stride + ix_blk) as u32;
+                    let d = ((iy_blk + 2) * row_stride + ix_blk + 2) as u32;
+                    indices.extend_from_slice(&[a, c, b, b, c, d]);
                     continue;
                 }
+            }
 
-                let base = verts.len() as u32;
-                verts.extend_from_slice(&[
-                    MeshVertex { uv_depth: [um, v0, dm0, 0.0] },
-                    MeshVertex { uv_depth: [u0, vm, d0m, 0.0] },
-                    MeshVertex { uv_depth: [um, vm, dmm, 0.0] },
-                    MeshVertex { uv_depth: [u1, vm, d1m, 0.0] },
-                    MeshVertex { uv_depth: [um, v1, dm1, 0.0] },
-                ]);
-                let (itm, ilm, ic, irm, ibm) = (base, base + 1, base + 2, base + 3, base + 4);
-                if ok0 {
-                    indices.extend_from_slice(&[i00 as u32, ilm, itm, itm, ilm, ic]);
-                }
-                if ok1 {
-                    indices.extend_from_slice(&[itm, ic, i10 as u32, i10 as u32, ic, irm]);
-                }
-                if ok2 {
-                    indices.extend_from_slice(&[ilm, i01 as u32, ic, ic, i01 as u32, ibm]);
-                }
-                if ok3 {
-                    indices.extend_from_slice(&[ic, ibm, irm, irm, ibm, i11 as u32]);
+            let y_lim = (iy_blk + 2).min(gy);
+            let x_lim = (ix_blk + 2).min(gx);
+            for iy in iy_blk..y_lim {
+                let v0 = iy as f32 * inv_gy;
+                let v1 = (iy + 1) as f32 * inv_gy;
+                let vm = 0.5 * (v0 + v1);
+                for ix in ix_blk..x_lim {
+                    let i00 = iy * row_stride + ix;
+                    let i10 = i00 + 1;
+                    let i01 = i00 + row_stride;
+                    let i11 = i01 + 1;
+
+                    let (d00, d10, d01, d11) =
+                        (depths[i00], depths[i10], depths[i01], depths[i11]);
+                    let (c00, c10, c01, c11) =
+                        (cliffs[i00], cliffs[i10], cliffs[i01], cliffs[i11]);
+
+                    if quad_is_valid(d00, d10, d01, d11, c00, c10, c01, c11, MESH_CLIFF_DELTA) {
+                        let a = i00 as u32;
+                        let b = i10 as u32;
+                        let c = i01 as u32;
+                        let d = i11 as u32;
+                        indices.extend_from_slice(&[a, c, b, b, c, d]);
+                    } else if layer.has_real_depth {
+                        let u0 = ix as f32 * inv_gx;
+                        let u1 = (ix + 1) as f32 * inv_gx;
+                        let um = 0.5 * (u0 + u1);
+
+                        let dm0 = sample_bilinear(&depth_buf, w, h, um, v0);
+                        let dm1 = sample_bilinear(&depth_buf, w, h, um, v1);
+                        let d0m = sample_bilinear(&depth_buf, w, h, u0, vm);
+                        let d1m = sample_bilinear(&depth_buf, w, h, u1, vm);
+                        let dmm = sample_bilinear(&depth_buf, w, h, um, vm);
+
+                        let cm0 = sample_cliff(&cliff_mask, w, h, um, v0);
+                        let cm1 = sample_cliff(&cliff_mask, w, h, um, v1);
+                        let c0m = sample_cliff(&cliff_mask, w, h, u0, vm);
+                        let c1m = sample_cliff(&cliff_mask, w, h, u1, vm);
+                        let cmm = sample_cliff(&cliff_mask, w, h, um, vm);
+
+                        let ok0 = quad_is_valid(d00, dm0, d0m, dmm, c00, cm0, c0m, cmm, sub_delta);
+                        let ok1 = quad_is_valid(dm0, d10, dmm, d1m, cm0, c10, cmm, c1m, sub_delta);
+                        let ok2 = quad_is_valid(d0m, dmm, d01, dm1, c0m, cmm, c01, cm1, sub_delta);
+                        let ok3 = quad_is_valid(dmm, d1m, dm1, d11, cmm, c1m, cm1, c11, sub_delta);
+                        if !(ok0 || ok1 || ok2 || ok3) {
+                            continue;
+                        }
+
+                        let base = verts.len() as u32;
+                        verts.extend_from_slice(&[
+                            MeshVertex { uv_depth: [um, v0, dm0, 0.0] },
+                            MeshVertex { uv_depth: [u0, vm, d0m, 0.0] },
+                            MeshVertex { uv_depth: [um, vm, dmm, 0.0] },
+                            MeshVertex { uv_depth: [u1, vm, d1m, 0.0] },
+                            MeshVertex { uv_depth: [um, v1, dm1, 0.0] },
+                        ]);
+                        let (itm, ilm, ic, irm, ibm) =
+                            (base, base + 1, base + 2, base + 3, base + 4);
+                        if ok0 {
+                            indices.extend_from_slice(&[i00 as u32, ilm, itm, itm, ilm, ic]);
+                        }
+                        if ok1 {
+                            indices.extend_from_slice(&[itm, ic, i10 as u32, i10 as u32, ic, irm]);
+                        }
+                        if ok2 {
+                            indices.extend_from_slice(&[ilm, i01 as u32, ic, ic, i01 as u32, ibm]);
+                        }
+                        if ok3 {
+                            indices.extend_from_slice(&[ic, ibm, irm, irm, ibm, i11 as u32]);
+                        }
+                    }
                 }
             }
         }

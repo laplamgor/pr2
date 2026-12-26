@@ -1045,8 +1045,19 @@ pub fn build_layer_splats(
 }
 
 /// Build ONLY depth-cliff silhouette edge splats + disocclusion infill splats
-/// for `SplatTech::MeshHybrid` (10×–25× fewer splats than full 3DGS).
+/// for `SplatTech::MeshHybrid` (deduplicated & adaptively merged 4×4→2×2→1×1).
 pub fn build_cliff_and_infill_splats(layer: &LayerAsset, infill: InfillMode) -> Vec<GaussianSplat> {
+    use crate::mesh_builder::{MESH_GRID_X, MESH_GRID_Y};
+    build_cliff_and_infill_splats_with_grid(layer, infill, MESH_GRID_X, MESH_GRID_Y)
+}
+
+/// Same as `build_cliff_and_infill_splats`, matching a custom mesh grid resolution.
+pub fn build_cliff_and_infill_splats_with_grid(
+    layer: &LayerAsset,
+    infill: InfillMode,
+    max_gx: usize,
+    max_gy: usize,
+) -> Vec<GaussianSplat> {
     let w = layer.width as usize;
     let h = layer.height as usize;
     if w < 2 || h < 2 {
@@ -1075,18 +1086,16 @@ pub fn build_cliff_and_infill_splats(layer: &LayerAsset, infill: InfillMode) -> 
         depth,
     };
 
-    // Emit crisp 1×1 real surfels for every subdivided mesh micro-quad that
-    // `build_surface_mesh` skipped because of a cliff. This must mirror the
-    // mesh builder's exact grid/bilinear/cliff-mask validity tests, otherwise
-    // narrow 4K silhouettes (edges that fall between coarse grid corners) leave
-    // uncovered holes in Mesh+GS mode.
+    // Emit crisp surfels for every subdivided mesh micro-quad that
+    // `build_surface_mesh_with_grid` skipped because of a cliff. Mark a
+    // deduplicated boolean mask first, then adaptively merge homogeneous
+    // 4×4 / 2×2 interior patches while keeping real edges at crisp 1×1.
     if layer.has_real_depth {
         use crate::mesh_builder::{
-            MESH_CLIFF_DELTA, MESH_GRID_X, MESH_GRID_Y, quad_is_valid, sample_bilinear,
-            sample_cliff,
+            MESH_CLIFF_DELTA, quad_is_valid, sample_bilinear, sample_cliff,
         };
-        let gx = MESH_GRID_X.min(w - 1).max(1);
-        let gy = ((gx * h) / w).clamp(1, MESH_GRID_Y).min(h - 1);
+        let gx = max_gx.min(w - 1).max(1);
+        let gy = ((gx * h) / w).clamp(1, max_gy).min(h - 1);
         let inv_gx = 1.0 / gx as f32;
         let inv_gy = 1.0 / gy as f32;
         let row_stride = gx + 1;
@@ -1104,6 +1113,7 @@ pub fn build_cliff_and_infill_splats(layer: &LayerAsset, infill: InfillMode) -> 
         let sub_delta = MESH_CLIFF_DELTA * 0.5;
         let w_last = (w - 1) as f32;
         let h_last = (h - 1) as f32;
+        let mut need_cliff = vec![false; w * h];
 
         for iy in 0..gy {
             let v0 = iy as f32 * inv_gy;
@@ -1153,8 +1163,6 @@ pub fn build_cliff_and_infill_splats(layer: &LayerAsset, infill: InfillMode) -> 
                     continue;
                 }
 
-                // Cover only pixels in the skipped micro-quadrants; valid
-                // neighboring micro-quads stay crisp on the mesh.
                 let x0 = ((u0 * w_last).floor() as usize).min(w - 1);
                 let x1 = ((u1 * w_last).ceil() as usize).min(w - 1);
                 let y0 = ((v0 * h_last).floor() as usize).min(h - 1);
@@ -1163,9 +1171,9 @@ pub fn build_cliff_and_infill_splats(layer: &LayerAsset, infill: InfillMode) -> 
                 for y in y0..=y1 {
                     let pv = y as f32 / h_last.max(1.0);
                     let bottom = pv >= vm;
+                    let row = y * w;
                     for x in x0..=x1 {
-                        let c = ctx.px_rgba(x, y);
-                        if c[3] < 8 {
+                        if ctx.px_rgba(x, y)[3] < 8 {
                             continue;
                         }
                         let pu = x as f32 / w_last.max(1.0);
@@ -1176,13 +1184,35 @@ pub fn build_cliff_and_infill_splats(layer: &LayerAsset, infill: InfillMode) -> 
                             (false, true) => ok2,
                             (true, true) => ok3,
                         };
-                        if covered {
-                            continue;
+                        if !covered {
+                            need_cliff[row + x] = true;
                         }
-                        let d = ctx.px_depth(x, y);
+                    }
+                }
+            }
+        }
+
+        // Adaptive 4×4 -> 2×2 -> 1×1 quadtree merge over deduplicated cliff mask.
+        fn emit_cliff_cell(
+            ctx: &mut BuildCtx<'_>,
+            need_cliff: &[bool],
+            x0: usize,
+            y0: usize,
+            size: usize,
+        ) {
+            let x_end = (x0 + size).min(ctx.w);
+            let y_end = (y0 + size).min(ctx.h);
+            if x0 >= x_end || y0 >= y_end {
+                return;
+            }
+            if size == 1 {
+                if need_cliff[y0 * ctx.w + x0] {
+                    let c = ctx.px_rgba(x0, y0);
+                    if c[3] >= 8 {
+                        let d = ctx.px_depth(x0, y0);
                         ctx.emit_leaf(
-                            x,
-                            y,
+                            x0,
+                            y0,
                             1,
                             c[0] as f32,
                             c[1] as f32,
@@ -1192,6 +1222,80 @@ pub fn build_cliff_and_infill_splats(layer: &LayerAsset, infill: InfillMode) -> 
                         );
                     }
                 }
+                return;
+            }
+
+            let mut any = false;
+            let mut all = true;
+            let mut sr = 0.0f32;
+            let mut sg = 0.0f32;
+            let mut sb = 0.0f32;
+            let mut sa = 0.0f32;
+            let mut sd = 0.0f32;
+            let mut cnt = 0.0f32;
+            let mut min_a = 255u8;
+            let mut max_a = 0u8;
+            for y in y0..y_end {
+                let row = y * ctx.w;
+                for x in x0..x_end {
+                    if need_cliff[row + x] {
+                        any = true;
+                        let c = ctx.px_rgba(x, y);
+                        sr += c[0] as f32;
+                        sg += c[1] as f32;
+                        sb += c[2] as f32;
+                        sa += c[3] as f32;
+                        sd += ctx.px_depth(x, y);
+                        min_a = min_a.min(c[3]);
+                        max_a = max_a.max(c[3]);
+                        cnt += 1.0;
+                    } else {
+                        all = false;
+                    }
+                }
+            }
+            if !any {
+                return;
+            }
+            if all && cnt > 0.0 && max_a.saturating_sub(min_a) <= 14 {
+                let mean_r = sr / cnt;
+                let mean_g = sg / cnt;
+                let mean_b = sb / cnt;
+                let mean_a = sa / cnt;
+                let mean_d = sd / cnt;
+                let color_tol = if size <= 2 { 20.0f32 } else { 12.0f32 };
+                let depth_tol = 0.010f32;
+                let mut ok = true;
+                'check: for y in y0..y_end {
+                    for x in x0..x_end {
+                        let c = ctx.px_rgba(x, y);
+                        let err_c = (c[0] as f32 - mean_r)
+                            .abs()
+                            .max((c[1] as f32 - mean_g).abs())
+                            .max((c[2] as f32 - mean_b).abs());
+                        let err_d = (ctx.px_depth(x, y) - mean_d).abs();
+                        if err_c > color_tol || err_d > depth_tol {
+                            ok = false;
+                            break 'check;
+                        }
+                    }
+                }
+                if ok {
+                    ctx.emit_leaf(x0, y0, size, mean_r, mean_g, mean_b, mean_a, mean_d);
+                    return;
+                }
+            }
+
+            let half = size / 2;
+            emit_cliff_cell(ctx, need_cliff, x0, y0, half);
+            emit_cliff_cell(ctx, need_cliff, x0 + half, y0, half);
+            emit_cliff_cell(ctx, need_cliff, x0, y0 + half, half);
+            emit_cliff_cell(ctx, need_cliff, x0 + half, y0 + half, half);
+        }
+
+        for y0 in (0..h).step_by(4) {
+            for x0 in (0..w).step_by(4) {
+                emit_cliff_cell(&mut ctx, &need_cliff, x0, y0, 4);
             }
         }
 
@@ -1298,7 +1402,7 @@ mod tests {
         let w = 1920usize;
         let h = 1080usize;
         let gx = crate::mesh_builder::MESH_GRID_X.min(w - 1).max(1);
-        let vertex_x = ((320.0 / gx as f32) * (w - 1) as f32).round() as usize;
+        let vertex_x = (((gx / 2) as f32 / gx as f32) * (w - 1) as f32).round() as usize;
         let row = 540usize;
         let mut rgba = vec![180u8; w * h * 4];
         for px in rgba.chunks_exact_mut(4) {

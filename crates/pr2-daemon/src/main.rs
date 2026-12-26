@@ -5,7 +5,7 @@ use pr2_core::{
     load_layer_pair,
 };
 use pr2_platform::{DesktopHost, PlatformDesktopHost, PowerState};
-use pr2_render::{Pr2Renderer, verify_gpu_pipelines};
+use pr2_render::{Pr2Renderer, verify_gpu_pipelines_for_scene};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 struct CliArgs {
     verify_gpu: bool,
+    width: Option<u32>,
+    height: Option<u32>,
     params: RenderParams,
     bg_color: Option<PathBuf>,
     bg_depth: Option<PathBuf>,
@@ -24,6 +26,8 @@ fn parse_args() -> CliArgs {
     let mut args = std::env::args().skip(1);
     let mut out = CliArgs {
         verify_gpu: false,
+        width: None,
+        height: None,
         params: RenderParams::default(),
         bg_color: None,
         bg_depth: None,
@@ -80,6 +84,8 @@ fn parse_args() -> CliArgs {
             "--bg-depth" => out.bg_depth = args.next().map(PathBuf::from),
             "--color" | "--fg-color" => out.fg_color = args.next().map(PathBuf::from),
             "--depth" | "--fg-depth" => out.fg_depth = args.next().map(PathBuf::from),
+            "--width" => out.width = args.next().and_then(|s| s.parse::<u32>().ok()),
+            "--height" => out.height = args.next().and_then(|s| s.parse::<u32>().ok()),
             _ => {}
         }
     }
@@ -479,18 +485,33 @@ fn main() -> Result<()> {
     let args = parse_args();
 
     if args.verify_gpu {
-        let report = verify_gpu_pipelines()?;
+        let scene = load_scene_from_paths(
+            args.bg_color,
+            args.bg_depth,
+            args.fg_color,
+            args.fg_depth,
+            None,
+            None,
+            DepthEncoding::Auto,
+        )?;
+        let w = args.width.unwrap_or(scene.layers[0].width);
+        let h = args.height.unwrap_or(scene.layers[0].height);
+        let report = verify_gpu_pipelines_for_scene(&scene, w, h, args.params.infill)?;
+        let fps = |ms: f64| if ms > 0.0 { 1000.0 / ms } else { 0.0 };
         println!("GPU verification PASSED");
         println!("  Adapter:                {}", report.adapter_name);
         println!("  Backend:                {}", report.backend);
+        println!("  Render size:            {}x{}", report.render_size.0, report.render_size.1);
+        println!("  Infill mode:            {}", args.params.infill.short_label());
+        println!("  Mesh triangles:         {}", report.mesh_triangles);
         println!("  3DGS splat count:       {}", report.splat_count);
         println!("  Mesh+GS cliff splats:   {}", report.cliff_splat_count);
-        println!("  Mesh+GS @ 0° time:      {:.2} ms", report.mesh_zero_ms);
-        println!("  Mesh+GS tilted time:    {:.2} ms", report.mesh_tilted_ms);
-        println!("  EWA (compute) tilted:   {:.2} ms", report.ewa_tilted_ms);
-        println!("  2DGS (compute) tilted:  {:.2} ms", report.surfel_2dgs_tilted_ms);
-        println!("  Mesh+GS + SS DoF:       {:.2} ms", report.ss_dof_ms);
-        println!("  Mesh+GS Free 3D orbit:  {:.2} ms", report.free3d_ms);
+        println!("  Mesh+GS @ 0° time:      {:.2} ms ({:.0} FPS)", report.mesh_zero_ms, fps(report.mesh_zero_ms));
+        println!("  Mesh+GS tilted time:    {:.2} ms ({:.0} FPS)", report.mesh_tilted_ms, fps(report.mesh_tilted_ms));
+        println!("  EWA (compute) tilted:   {:.2} ms ({:.0} FPS)", report.ewa_tilted_ms, fps(report.ewa_tilted_ms));
+        println!("  2DGS (compute) tilted:  {:.2} ms ({:.0} FPS)", report.surfel_2dgs_tilted_ms, fps(report.surfel_2dgs_tilted_ms));
+        println!("  Mesh+GS + SS DoF:       {:.2} ms ({:.0} FPS)", report.ss_dof_ms, fps(report.ss_dof_ms));
+        println!("  Mesh+GS Free 3D orbit:  {:.2} ms ({:.0} FPS)", report.free3d_ms, fps(report.free3d_ms));
         println!("  Lit pixels:             {}", report.lit_pixels);
         return Ok(());
     }
