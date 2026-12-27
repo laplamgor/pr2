@@ -14,3 +14,6 @@ pr2-platform.workspace = true
 pr2-render.workspace = true
 serde_json.workspace = true
 wgpu.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

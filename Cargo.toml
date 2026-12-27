@@ -17,7 +17,7 @@ license = "MIT"
 anyhow = "1.0"
 bytemuck = { version = "1.21", features = ["derive"] }
 dirs = "6"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "tiff", "ico", "tga"] }
 pollster = "0.4"
 raw-window-handle = "0.6"
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -57,6 +57,14 @@ windows = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Linux desktop wallpaper host (Wayland layer-shell / X11)
+libc = "0.2"
+x11 = { version = "2.21", default-features = false, features = ["xlib"] }
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+zbus = "5.14"
 
 # Internal workspace crates
 pr2-core = { path = "crates/pr2-core" }

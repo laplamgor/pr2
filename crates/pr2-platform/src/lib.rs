@@ -36,7 +36,19 @@ pub trait DesktopHost: HasWindowHandle + HasDisplayHandle {
     fn query_power_state(&self) -> PowerState;
     /// Pump OS events without blocking.
     fn pump_events(&mut self);
+    /// Whether the host surface was closed by the compositor (e.g. monitor removed).
+    fn should_quit(&self) -> bool {
+        false
+    }
 }
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{
+    KdeDesktopHost as PlatformDesktopHost, primary_refresh_rate_hz, primary_screen_size,
+    restore_plasma_wallpapers,
+};
 
 #[cfg(target_os = "macos")]
 pub mod macos;

@@ -25,9 +25,19 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-import cv2
-import numpy as np
-from PIL import Image, ImageOps
+try:
+    import cv2
+    import numpy as np
+    from PIL import Image, ImageOps
+except ModuleNotFoundError as exc:
+    missing = exc.name or "a required Python package"
+    raise SystemExit(
+        f"Missing Python module '{missing}' in {sys.executable}.\n"
+        "Install the script dependencies into the project's .venv, e.g.:\n"
+        "  python3 -m venv .venv\n"
+        "  .venv/bin/python -m pip install -r scripts/requirements-depth.txt\n"
+        "Or set PR2_PYTHON to a Python interpreter that has these packages installed."
+    ) from exc
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 # MPS requires low <= high watermark ratio; PyTorch defaults low to 1.4, so
@@ -35,6 +45,8 @@ os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 os.environ.setdefault("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.80")
 os.environ.setdefault("PYTORCH_MPS_LOW_WATERMARK_RATIO", "0.60")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:False")
+# ROCm/HIP (AMD GPUs) reads either HIP-specific or legacy CUDA allocator config.
+os.environ.setdefault("PYTORCH_HIP_ALLOC_CONF", "expandable_segments:False")
 
 
 def _configure_strict_vram_limit(device) -> tuple[Optional[float], Optional[float]]:
@@ -171,16 +183,62 @@ def _write_progress(progress_file: Optional[Path], pct: int, stage: str) -> None
         pass
 
 
-def load_depth_pro2(model_name: str, progress_file: Optional[Path] = None):
-    import depth_pro_2
-    import torch
+def _resolve_torch_device(requested: Optional[str], torch) -> "torch.device":
+    """Pick inference device; on ROCm PyTorch exposes the AMD GPU as device 'cuda'."""
+    want = (requested or os.environ.get("PR2_DEPTH_DEVICE") or "auto").strip().lower()
+    if want not in ("auto", "cuda", "gpu", "cpu", "mps"):
+        print(f"[depth_pro_2] Unknown device '{want}', falling back to auto", flush=True)
+        want = "auto"
 
-    if torch.cuda.is_available():
-        device = torch.device("cuda")
-    elif torch.backends.mps.is_available():
-        device = torch.device("mps")
-    else:
-        device = torch.device("cpu")
+    if want in ("auto", "cuda", "gpu"):
+        if torch.cuda.is_available():
+            dev = torch.device("cuda")
+            backend = "AMD ROCm/HIP" if getattr(torch.version, "hip", None) else "NVIDIA CUDA"
+            props = torch.cuda.get_device_properties(dev)
+            arch = getattr(props, "gcnArchName", None)
+            label = f"{props.name}{' (' + str(arch) + ')' if arch else ''}"
+            print(
+                f"[depth_pro_2] GPU acceleration enabled via {backend}: {label} "
+                f"(torch {torch.__version__}, hip {getattr(torch.version, 'hip', None) or 'n/a'})",
+                flush=True,
+            )
+            return dev
+        if want != "auto":
+            print(
+                "[depth_pro_2] WARNING: GPU device requested but torch.cuda.is_available() "
+                f"is False (torch {torch.__version__}); falling back to CPU/MPS. "
+                "For AMD GPUs install a ROCm build of PyTorch.",
+                flush=True,
+            )
+    if want in ("auto", "mps") and torch.backends.mps.is_available():
+        return torch.device("mps")
+    print(f"[depth_pro_2] Using CPU inference (torch {torch.__version__})", flush=True)
+    return torch.device("cpu")
+
+
+def load_depth_pro2(
+    model_name: str,
+    progress_file: Optional[Path] = None,
+    device_arg: Optional[str] = None,
+):
+    try:
+        import torch
+    except ModuleNotFoundError as exc:
+        raise SystemExit(
+            f"Missing 'torch' in {sys.executable}. Install PyTorch into .venv first:\n"
+            "  .venv/bin/python -m pip install torch --index-url https://download.pytorch.org/whl/cpu\n"
+            "  (For AMD GPUs use a ROCm index URL such as .../whl/rocm7.2; on CUDA GPUs use .../whl/cu128.)"
+        ) from exc
+    try:
+        import depth_pro_2
+    except ModuleNotFoundError as exc:
+        raise SystemExit(
+            f"Missing 'depth_pro_2' in {sys.executable}. Install Apple's official package:\n"
+            "  .venv/bin/python -m pip install "
+            '"git+https://github.com/apple-aiml-research/ml-depth-pro-2.git"'
+        ) from exc
+
+    device = _resolve_torch_device(device_arg, torch)
     vram_info = _configure_strict_vram_limit(device)
     _write_progress(progress_file, 15, f"Loading {model_name} on {device}...")
     print(f"[depth_pro_2] Loading {model_name} on {device}...", flush=True)
@@ -286,12 +344,18 @@ def main() -> None:
     )
     parser.add_argument("--progress-file", type=Path, help="Optional file receiving '<pct>|<stage>' updates")
     parser.add_argument("--download-only", action="store_true", help="Download/verify model weights and exit")
+    parser.add_argument(
+        "--device",
+        choices=["auto", "cuda", "gpu", "cpu", "mps"],
+        default=None,
+        help="Inference device ('cuda'/'gpu' uses ROCm for AMD or CUDA for NVIDIA; also PR2_DEPTH_DEVICE)",
+    )
     args = parser.parse_args()
 
     _write_progress(args.progress_file, 5, f"Initializing Python & {args.model}...")
     vram_info: tuple[Optional[float], Optional[float]] = (None, None)
     try:
-        model, transform, device, vram_info = load_depth_pro2(args.model, args.progress_file)
+        model, transform, device, vram_info = load_depth_pro2(args.model, args.progress_file, args.device)
 
         if args.download_only:
             _write_progress(args.progress_file, 100, f"Downloaded {args.model}")

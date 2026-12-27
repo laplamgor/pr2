@@ -15,6 +15,7 @@ struct CliArgs {
     verify_gpu: bool,
     width: Option<u32>,
     height: Option<u32>,
+    restore_wallpaper: bool,
     params: RenderParams,
     bg_color: Option<PathBuf>,
     bg_depth: Option<PathBuf>,
@@ -28,6 +29,7 @@ fn parse_args() -> CliArgs {
         verify_gpu: false,
         width: None,
         height: None,
+        restore_wallpaper: false,
         params: RenderParams::default(),
         bg_color: None,
         bg_depth: None,
@@ -38,6 +40,7 @@ fn parse_args() -> CliArgs {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--verify-gpu" => out.verify_gpu = true,
+            "--restore-wallpaper" => out.restore_wallpaper = true,
             "--tech" | "--mode" => {
                 if let Some(t) = args.next().and_then(|s| SplatTech::from_cli(&s)) {
                     out.params.tech = t;
@@ -150,8 +153,8 @@ fn spawn_ipc_server(
 
     let path = ipc_endpoint();
     let _ = std::fs::remove_file(path);
-    let listener = UnixListener::bind(path)
-        .with_context(|| format!("Failed to bind IPC socket {path}"))?;
+    let listener =
+        UnixListener::bind(path).with_context(|| format!("Failed to bind IPC socket {path}"))?;
     log::info!("IPC listening on {path}");
 
     std::thread::spawn(move || {
@@ -193,7 +196,31 @@ fn spawn_ipc_server(
     Ok(())
 }
 
+#[cfg(unix)]
+static SHUTDOWN_SIGNALLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_termination_signal(_: libc::c_int) {
+    SHUTDOWN_SIGNALLED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_signal_handlers() {
+    unsafe {
+        let handler = handle_termination_signal as extern "C" fn(libc::c_int) as usize;
+        libc::signal(libc::SIGINT, handler);
+        libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGHUP, handler);
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
+#[cfg(not(unix))]
+fn install_signal_handlers() {}
+
 fn run_daemon(args: CliArgs) -> Result<()> {
+    install_signal_handlers();
     let (ipc_tx, ipc_rx): (
         mpsc::Sender<(DaemonCommand, Option<mpsc::Sender<DaemonStatus>>)>,
         Receiver<(DaemonCommand, Option<mpsc::Sender<DaemonStatus>>)>,
@@ -201,7 +228,7 @@ fn run_daemon(args: CliArgs) -> Result<()> {
     spawn_ipc_server(ipc_tx)?;
 
     let mut host = PlatformDesktopHost::new()?;
-    let (width, height) = host.drawable_size();
+    let (mut width, mut height) = host.drawable_size();
     log::info!(
         "Desktop wallpaper host ready: {}x{} (tech={}, proj={}, infill={})",
         width,
@@ -301,6 +328,27 @@ fn run_daemon(args: CliArgs) -> Result<()> {
     loop {
         host.pump_events();
 
+        #[cfg(unix)]
+        if SHUTDOWN_SIGNALLED.load(std::sync::atomic::Ordering::SeqCst) {
+            log::info!("Termination signal received; restoring desktop wallpaper");
+            break;
+        }
+        if host.should_quit() {
+            log::info!("Desktop wallpaper surface closed by compositor; exiting cleanly");
+            break;
+        }
+
+        let (new_w, new_h) = host.drawable_size();
+        if new_w > 0 && new_h > 0 && (new_w != width || new_h != height) {
+            log::info!("Desktop drawable resized: {width}x{height} -> {new_w}x{new_h}");
+            width = new_w;
+            height = new_h;
+            config.width = width;
+            config.height = height;
+            surface.configure(&device, &config);
+            dirty = true;
+        }
+
         while let Ok((cmd, reply)) = ipc_rx.try_recv() {
             match cmd {
                 DaemonCommand::UpdateParams { params: p } => {
@@ -398,7 +446,11 @@ fn run_daemon(args: CliArgs) -> Result<()> {
         }
 
         let power = host.query_power_state();
-        if !dirty && (manual_pause || power == PowerState::Occluded) {
+        let suspended = matches!(
+            power,
+            PowerState::Occluded | PowerState::FullscreenApp | PowerState::Sleeping
+        );
+        if !dirty && (manual_pause || suspended) {
             std::thread::sleep(Duration::from_millis(250));
             last_tick = Instant::now();
             continue;
@@ -478,11 +530,31 @@ fn run_daemon(args: CliArgs) -> Result<()> {
         dirty = false;
         last_render = Instant::now();
     }
+
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(ipc_endpoint());
+    // Natural drop order drops wgpu `surface` (declared after `host`) before `host`,
+    // which prevents use-after-free on the Wayland wl_surface proxy.
+    Ok(())
 }
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = parse_args();
+
+    if args.restore_wallpaper {
+        #[cfg(target_os = "linux")]
+        {
+            pr2_platform::restore_plasma_wallpapers()?;
+            println!("Restored previous Plasma wallpaper(s).");
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            println!("--restore-wallpaper is only needed on KDE Plasma (Linux).");
+            return Ok(());
+        }
+    }
 
     if args.verify_gpu {
         let scene = load_scene_from_paths(
