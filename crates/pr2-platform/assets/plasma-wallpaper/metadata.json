@@ -1,0 +1,17 @@
+{
+    "KPackageStructure": "Plasma/Wallpaper",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "pr2 contributors"
+            }
+        ],
+        "Description": "Transparent Plasma wallpaper host for the pr2 live wallpaper daemon",
+        "Icon": "preferences-desktop-wallpaper",
+        "Id": "io.github.laplamgor.pr2",
+        "License": "MIT",
+        "Name": "pr2 Live Wallpaper",
+        "Website": "https://github.com/laplamgor/pr2"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

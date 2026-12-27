@@ -28,7 +28,7 @@ use pr2_core::{
 use preview::PreviewProgram;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -119,6 +119,23 @@ enum Message {
     SetMotionScale(f32),
     LoadDemoScene,
     PickSinglePair,
+    ImportLocalImages,
+    ImportLocalFolder,
+    LocalImportsLoaded {
+        token: u64,
+        items: Vec<LocalImportItem>,
+        selected: usize,
+        result: Result<SceneAsset, String>,
+    },
+    LocalImportSelectedLoaded {
+        token: u64,
+        index: usize,
+        result: Result<SceneAsset, String>,
+    },
+    SelectLocalImport(usize),
+    StepLocalImport(i32),
+    ClearLocalImports,
+    DesktopApplyFinished(Result<(), String>),
     ApplyToDesktop,
     StopDaemon,
     DaemonStatusUpdated(Option<DaemonStatus>),
@@ -224,6 +241,13 @@ enum Message {
     },
 }
 
+#[derive(Debug, Clone)]
+struct LocalImportItem {
+    path: PathBuf,
+    name: String,
+    thumb: img::Handle,
+}
+
 struct Pr2App {
     storage: AppStorage,
     thumb_cache: ThumbDiskCache,
@@ -249,6 +273,10 @@ struct Pr2App {
     studio_2d_handle: Option<img::Handle>,
     bg_paths: Option<(PathBuf, PathBuf)>,
     fg_paths: Option<(PathBuf, PathBuf)>,
+    local_imports: Vec<LocalImportItem>,
+    local_import_index: usize,
+    local_import_token: u64,
+    importing_local: bool,
     params: RenderParams,
     target_focus: f32,
     camera: ParallaxCamera,
@@ -256,6 +284,7 @@ struct Pr2App {
     drag_button: Option<iced::mouse::Button>,
     last_cursor: Option<iced::Point>,
     shift_down: bool,
+    ctrl_down: bool,
     held_keys: HashSet<String>,
     last_tick: Instant,
     gpu_frame_counter: Arc<AtomicU32>,
@@ -472,6 +501,142 @@ fn snapshot_scene_for_history(
     })
 }
 
+const LOCAL_IMAGE_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "ico", "tga",
+];
+const LOCAL_IMAGE_DIALOG_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "ico", "tga",
+];
+const MAX_LOCAL_IMPORTS: usize = 500;
+
+fn is_supported_local_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| LOCAL_IMAGE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+fn scan_folder_images(folder: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(folder) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() && is_supported_local_image(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        let la = a
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        let lb = b
+            .file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        la.cmp(&lb)
+    });
+    out.truncate(MAX_LOCAL_IMPORTS);
+    out
+}
+
+fn local_file_label(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Local Image".to_string())
+}
+
+fn make_local_thumb(decoded: &image::DynamicImage) -> img::Handle {
+    let rgba = decoded.thumbnail(200, 120).to_rgba8();
+    let (tw, th) = rgba.dimensions();
+    img::Handle::from_rgba(tw, th, rgba.into_raw())
+}
+
+fn decode_local_image_scene_and_thumb(path: &Path) -> Result<(SceneAsset, img::Handle), String> {
+    let mut decoded =
+        image::open(path).map_err(|e| format!("Cannot decode {}: {e}", path.display()))?;
+    if decoded.width() > 8192 || decoded.height() > 8192 {
+        decoded = decoded.resize(8192, 8192, image::imageops::FilterType::Lanczos3);
+    }
+    let thumb = make_local_thumb(&decoded);
+    let rgba = decoded.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let scene = SceneAsset {
+        name: local_file_label(path),
+        layers: vec![LayerAsset::from_flat_image(
+            "Local Image",
+            w,
+            h,
+            rgba.into_raw(),
+        )],
+        estimated_fov_deg: None,
+        ai_backfill: None,
+    };
+    Ok((scene, thumb))
+}
+
+fn decode_local_image_scene(path: &Path) -> Result<SceneAsset, String> {
+    decode_local_image_scene_and_thumb(path).map(|(scene, _)| scene)
+}
+
+fn decode_local_thumb(path: &Path) -> Option<img::Handle> {
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let decoded = reader.decode().ok()?;
+    Some(make_local_thumb(&decoded))
+}
+
+fn build_local_import_batch(
+    paths: &[PathBuf],
+) -> (Vec<LocalImportItem>, usize, Result<SceneAsset, String>) {
+    let mut first_error: Option<String> = None;
+    let mut first_scene: Option<SceneAsset> = None;
+    let mut first_thumb: Option<img::Handle> = None;
+
+    if let Some(p) = paths.first() {
+        match decode_local_image_scene_and_thumb(p) {
+            Ok((scene, thumb)) => {
+                first_scene = Some(scene);
+                first_thumb = Some(thumb);
+            }
+            Err(e) => first_error = Some(e),
+        }
+    }
+
+    let mut items = Vec::new();
+    for (i, path) in paths.iter().enumerate() {
+        let thumb = if i == 0 {
+            first_thumb.clone().or_else(|| decode_local_thumb(path))
+        } else {
+            decode_local_thumb(path)
+        };
+        if let Some(thumb) = thumb {
+            items.push(LocalImportItem {
+                path: path.clone(),
+                name: local_file_label(path),
+                thumb,
+            });
+        }
+    }
+
+    if let Some(scene) = first_scene {
+        (items, 0, Ok(scene))
+    } else if let Some(item) = items.first() {
+        let fallback = decode_local_image_scene(&item.path)
+            .map_err(|e| format!("{} ({e})", first_error.unwrap_or_default()));
+        (items, 0, fallback)
+    } else {
+        (
+            items,
+            0,
+            Err(first_error.unwrap_or_else(|| "No valid images found".to_string())),
+        )
+    }
+}
+
 impl Pr2App {
     fn new() -> (Self, Task<Message>) {
         let storage = AppStorage::open_default()
@@ -528,6 +693,10 @@ impl Pr2App {
                 studio_2d_handle,
                 bg_paths,
                 fg_paths,
+                local_imports: Vec::new(),
+                local_import_index: 0,
+                local_import_token: 0,
+                importing_local: false,
                 params: RenderParams::default(),
                 target_focus: RenderParams::default().focus,
                 camera: ParallaxCamera::default(),
@@ -535,6 +704,7 @@ impl Pr2App {
                 drag_button: None,
                 last_cursor: None,
                 shift_down: false,
+                ctrl_down: false,
                 held_keys: HashSet::new(),
                 last_tick: Instant::now(),
                 gpu_frame_counter: Arc::new(AtomicU32::new(0)),
@@ -783,14 +953,27 @@ impl Pr2App {
             }
         }
 
-        let cmd = if self.bg_paths.is_some() || self.fg_paths.is_some() {
+        // Prefer the persisted snapshot paths so single-layer flat imports / booru images
+        // are pushed to the daemon instead of falling back to SetDemoScene.
+        let cmd = if let Some(s) = &snap {
+            DaemonCommand::SetScenePair {
+                bg_color: s.bg_color.clone(),
+                bg_depth: s.bg_depth.clone(),
+                fg_color: s.fg_color.clone(),
+                fg_depth: s.fg_depth.clone(),
+                ai_color: s.ai_color.clone(),
+                ai_depth: s.ai_depth.clone(),
+                encoding: DepthEncoding::Auto,
+                params: self.params,
+            }
+        } else if self.bg_paths.is_some() || self.fg_paths.is_some() {
             DaemonCommand::SetScenePair {
                 bg_color: self.bg_paths.as_ref().map(|(c, _)| c.clone()),
                 bg_depth: self.bg_paths.as_ref().map(|(_, d)| d.clone()),
                 fg_color: self.fg_paths.as_ref().map(|(c, _)| c.clone()),
                 fg_depth: self.fg_paths.as_ref().map(|(_, d)| d.clone()),
-                ai_color: snap.as_ref().and_then(|s| s.ai_color.clone()),
-                ai_depth: snap.as_ref().and_then(|s| s.ai_depth.clone()),
+                ai_color: None,
+                ai_depth: None,
                 encoding: DepthEncoding::Auto,
                 params: self.params,
             }
@@ -802,13 +985,48 @@ impl Pr2App {
 
         if send_ipc_command(&cmd).is_ok() {
             self.status_toast = "Updated live desktop wallpaper & saved to history".to_string();
+            Task::perform(query_daemon_status(), Message::DaemonStatusUpdated)
         } else {
-            match self.spawn_daemon() {
-                Ok(()) => self.status_toast = "Started pr2-daemon on desktop".to_string(),
-                Err(e) => self.status_toast = format!("Launch failed: {e}"),
+            let (init_bg, init_fg) = match &cmd {
+                DaemonCommand::SetScenePair {
+                    bg_color,
+                    bg_depth,
+                    fg_color,
+                    fg_depth,
+                    ..
+                } => (
+                    bg_color.clone().zip(bg_depth.clone()),
+                    fg_color.clone().zip(fg_depth.clone()),
+                ),
+                _ => (None, None),
+            };
+            match self.spawn_daemon(init_bg, init_fg) {
+                Ok(()) => {
+                    self.status_toast =
+                        "Starting pr2-daemon & applying wallpaper...".to_string();
+                    Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                for _ in 0..75 {
+                                    if send_ipc_command(&cmd).is_ok() {
+                                        return Ok(());
+                                    }
+                                    std::thread::sleep(Duration::from_millis(400));
+                                }
+                                Err("Timed out connecting to pr2-daemon IPC after 30s".to_string())
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("IPC task failed: {e}")))
+                        },
+                        Message::DesktopApplyFinished,
+                    )
+                }
+                Err(e) => {
+                    self.status_toast = format!("Launch failed: {e}");
+                    Task::perform(query_daemon_status(), Message::DaemonStatusUpdated)
+                }
             }
         }
-        Task::perform(query_daemon_status(), Message::DaemonStatusUpdated)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -960,6 +1178,7 @@ impl Pr2App {
             }
             Message::ModifiersChanged(mods) => {
                 self.shift_down = mods.shift();
+                self.ctrl_down = mods.control();
                 Task::none()
             }
             Message::KeyReleased(key) => {
@@ -1029,6 +1248,9 @@ impl Pr2App {
                     self.held_keys.insert(c.to_ascii_lowercase());
                 }
                 match key {
+                    Key::Character(ref c) if self.ctrl_down && c.eq_ignore_ascii_case("o") => {
+                        self.update(Message::ImportLocalImages)
+                    }
                     Key::Named(Named::Escape) => {
                         if self.selected_post.is_some() {
                             self.selected_post = None;
@@ -1043,6 +1265,20 @@ impl Pr2App {
                     Key::Named(Named::ArrowRight) if self.selected_post.is_some() => {
                         self.update(Message::StepDetail(1))
                     }
+                    Key::Named(Named::ArrowLeft)
+                        if self.selected_post.is_none()
+                            && self.nav == NavPage::Studio
+                            && self.local_imports.len() > 1 =>
+                    {
+                        self.update(Message::StepLocalImport(-1))
+                    }
+                    Key::Named(Named::ArrowRight)
+                        if self.selected_post.is_none()
+                            && self.nav == NavPage::Studio
+                            && self.local_imports.len() > 1 =>
+                    {
+                        self.update(Message::StepLocalImport(1))
+                    }
                     Key::Named(Named::Space)
                         if self.selected_post.is_some() && !self.loading_studio_post =>
                     {
@@ -1053,7 +1289,7 @@ impl Pr2App {
                         let p = self.selected_post.clone().unwrap();
                         self.update(Message::ToggleFavorite(p))
                     }
-                    Key::Character(ref c) if self.nav == NavPage::Studio => {
+                    Key::Character(ref c) if self.nav == NavPage::Studio && !self.ctrl_down => {
                         match c.to_ascii_lowercase().as_str() {
                             "1" => self.update(Message::SetTech(SplatTech::MeshHybrid)),
                             "2" => self.update(Message::SetTech(SplatTech::Ewa3dgs)),
@@ -1251,6 +1487,106 @@ impl Pr2App {
                     Err(e) => self.status_toast = format!("Load failed: {e}"),
                 }
                 Task::none()
+            }
+            Message::ImportLocalImages => {
+                let files = rfd::FileDialog::new()
+                    .set_title("Import Local Images")
+                    .add_filter("Images", LOCAL_IMAGE_DIALOG_EXTS)
+                    .pick_files();
+                match files {
+                    Some(paths) if !paths.is_empty() => self.start_local_import(paths),
+                    _ => Task::none(),
+                }
+            }
+            Message::ImportLocalFolder => {
+                let folder = rfd::FileDialog::new()
+                    .set_title("Import Images from Folder")
+                    .pick_folder();
+                match folder {
+                    Some(dir) => {
+                        let paths = scan_folder_images(&dir);
+                        self.start_local_import(paths)
+                    }
+                    None => Task::none(),
+                }
+            }
+            Message::LocalImportsLoaded {
+                token,
+                items,
+                selected,
+                result,
+            } => {
+                if token != self.local_import_token {
+                    return Task::none();
+                }
+                self.importing_local = false;
+                self.local_imports = items;
+                self.local_import_index = selected.min(self.local_imports.len().saturating_sub(1));
+                match result {
+                    Ok(scene) => {
+                        let count = self.local_imports.len();
+                        let (title, w, h) = self.apply_local_scene(scene);
+                        self.status_toast = format!(
+                            "Imported {title} ({w}×{h}) · {count} image(s) — click Generate Depth Pro 2 for 3D parallax or Set Wallpaper"
+                        );
+                    }
+                    Err(e) => {
+                        self.status_toast = format!("Import failed: {e}");
+                    }
+                }
+                Task::none()
+            }
+            Message::LocalImportSelectedLoaded {
+                token,
+                index,
+                result,
+            } => {
+                if token != self.local_import_token {
+                    return Task::none();
+                }
+                self.importing_local = false;
+                if index < self.local_imports.len() {
+                    self.local_import_index = index;
+                }
+                match result {
+                    Ok(scene) => {
+                        let (title, w, h) = self.apply_local_scene(scene);
+                        let pos = self.local_import_index + 1;
+                        let total = self.local_imports.len();
+                        self.status_toast = format!(
+                            "Loaded {title} ({w}×{h}) [{pos}/{total}] — Set Wallpaper to apply"
+                        );
+                    }
+                    Err(e) => self.status_toast = format!("Load failed: {e}"),
+                }
+                Task::none()
+            }
+            Message::SelectLocalImport(index) => self.load_local_import_at(index),
+            Message::StepLocalImport(delta) => {
+                if self.local_imports.is_empty() {
+                    return Task::none();
+                }
+                let len = self.local_imports.len() as i32;
+                let next = (self.local_import_index as i32 + delta).rem_euclid(len) as usize;
+                self.load_local_import_at(next)
+            }
+            Message::ClearLocalImports => {
+                self.local_import_token = self.local_import_token.wrapping_add(1);
+                self.local_imports.clear();
+                self.local_import_index = 0;
+                self.importing_local = false;
+                self.status_toast = "Cleared local image import list".to_string();
+                Task::none()
+            }
+            Message::DesktopApplyFinished(res) => {
+                match res {
+                    Ok(()) => {
+                        self.status_toast =
+                            "Updated live desktop wallpaper & saved to history".to_string();
+                    }
+                    Err(e) => self.status_toast = format!("Apply failed: {e}"),
+                }
+                Task::perform(query_daemon_status(), Message::DaemonStatusUpdated)
             }
             Message::ApplyToDesktop => self.apply_current_scene_to_desktop(),
             Message::StopDaemon => {
@@ -2121,7 +2457,11 @@ impl Pr2App {
         });
     }
 
-    fn spawn_daemon(&self) -> anyhow::Result<()> {
+    fn spawn_daemon(
+        &self,
+        init_bg: Option<(PathBuf, PathBuf)>,
+        init_fg: Option<(PathBuf, PathBuf)>,
+    ) -> anyhow::Result<()> {
         let exe = std::env::current_exe()?;
         let daemon = exe
             .parent()
@@ -2137,6 +2477,8 @@ impl Pr2App {
             })
             .unwrap_or_else(|| PathBuf::from("pr2-daemon"));
 
+        let bg = init_bg.as_ref().or(self.bg_paths.as_ref());
+        let fg = init_fg.as_ref().or(self.fg_paths.as_ref());
         let mut cmd = Command::new(daemon);
         cmd.args([
             "--tech",
@@ -2155,14 +2497,103 @@ impl Pr2App {
         if self.params.ss_dof {
             cmd.arg("--ss-dof");
         }
-        if let Some((c, d)) = &self.bg_paths {
+        if let Some((c, d)) = bg {
             cmd.arg("--bg-color").arg(c).arg("--bg-depth").arg(d);
         }
-        if let Some((c, d)) = &self.fg_paths {
+        if let Some((c, d)) = fg {
             cmd.arg("--fg-color").arg(c).arg("--fg-depth").arg(d);
         }
         cmd.spawn()?;
         Ok(())
+    }
+
+    fn start_local_import(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
+        let mut clean = Vec::with_capacity(paths.len().min(MAX_LOCAL_IMPORTS));
+        for p in paths {
+            if is_supported_local_image(&p) && !clean.contains(&p) {
+                clean.push(p);
+                if clean.len() >= MAX_LOCAL_IMPORTS {
+                    break;
+                }
+            }
+        }
+        if clean.is_empty() {
+            self.status_toast =
+                "No supported images found (PNG, JPG, WebP, BMP, GIF, TIFF, ICO, TGA)".to_string();
+            return Task::none();
+        }
+
+        self.local_import_token = self.local_import_token.wrapping_add(1);
+        let token = self.local_import_token;
+        self.importing_local = true;
+        self.status_toast = format!("Importing {} image(s)...", clean.len());
+
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || build_local_import_batch(&clean))
+                    .await
+                    .unwrap_or_else(|e| {
+                        (Vec::new(), 0, Err(format!("Import task panicked: {e}")))
+                    })
+            },
+            move |(items, selected, result)| Message::LocalImportsLoaded {
+                token,
+                items,
+                selected,
+                result,
+            },
+        )
+    }
+
+    fn load_local_import_at(&mut self, index: usize) -> Task<Message> {
+        if index >= self.local_imports.len() {
+            return Task::none();
+        }
+        self.local_import_index = index;
+        self.importing_local = true;
+        self.local_import_token = self.local_import_token.wrapping_add(1);
+        let token = self.local_import_token;
+        let path = self.local_imports[index].path.clone();
+        self.status_toast = format!(
+            "Loading {}...",
+            path.file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default()
+        );
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || decode_local_image_scene(&path))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Decode task failed: {e}")))
+            },
+            move |result| Message::LocalImportSelectedLoaded {
+                token,
+                index,
+                result,
+            },
+        )
+    }
+
+    fn apply_local_scene(&mut self, scene: SceneAsset) -> (String, u32, u32) {
+        let title = scene.name.clone();
+        let (w, h) = scene
+            .layers
+            .first()
+            .map(|l| (l.width, l.height))
+            .unwrap_or((0, 0));
+        self.scene = Arc::new(scene);
+        self.scene_version += 1;
+        self.rebuild_2d_handle();
+        self.bg_paths = None;
+        self.fg_paths = None;
+        self.depth_error = None;
+        self.nav = NavPage::Studio;
+        self.selected_post = None;
+        self.selected_studio_url = None;
+        self.camera = ParallaxCamera::default();
+        self.free_cam = FreeCamera::default();
+        self.target_focus = self.params.focus;
+        (title, w, h)
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -2744,7 +3175,7 @@ impl Pr2App {
     }
 
     fn view_inspector(&self) -> Element<'_, Message> {
-        let scene_body = column![
+        let mut scene_body = column![
             button(
                 text(if self.depth_pro2_running {
                     format!(
@@ -2786,8 +3217,87 @@ impl Pr2App {
                     .style(theme::glass_button),
             ]
             .spacing(6),
+            row![
+                button(text(if self.importing_local {
+                    "Importing…"
+                } else {
+                    "Import Image"
+                }).size(11))
+                    .on_press_maybe((!self.importing_local).then_some(Message::ImportLocalImages))
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(theme::accent_button),
+                button(text("Folder").size(11))
+                    .on_press_maybe((!self.importing_local).then_some(Message::ImportLocalFolder))
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(theme::glass_button),
+            ]
+            .spacing(6),
         ]
         .spacing(8);
+
+        if !self.local_imports.is_empty() {
+            let cur = self.local_import_index.min(self.local_imports.len() - 1);
+            let mut thumbs = row![].spacing(4);
+            for (idx, item) in self.local_imports.iter().enumerate() {
+                thumbs = thumbs.push(
+                    button(
+                        img(item.thumb.clone())
+                            .width(Length::Fixed(80.0))
+                            .height(Length::Fixed(48.0))
+                            .content_fit(ContentFit::Cover),
+                    )
+                    .on_press(Message::SelectLocalImport(idx))
+                    .padding(2)
+                    .style(theme::segment_button(idx == cur)),
+                );
+            }
+            let current_name = self.local_imports[cur].name.clone();
+            scene_body = scene_body.push(
+                container(
+                    column![
+                        row![
+                            text(format!(
+                                "LOCAL IMAGES ({}/{})",
+                                cur + 1,
+                                self.local_imports.len()
+                            ))
+                            .size(10)
+                            .color(theme::TEXT_MUTED),
+                            Space::new().width(Length::Fill),
+                            button(text("Clear").size(10))
+                                .on_press(Message::ClearLocalImports)
+                                .padding([2, 7])
+                                .style(theme::segment_button(false)),
+                        ]
+                        .align_y(Alignment::Center),
+                        row![
+                            button(text("‹").size(12))
+                                .on_press(Message::StepLocalImport(-1))
+                                .padding([3, 9])
+                                .style(theme::glass_button),
+                            container(text(current_name).size(11).color(theme::TEXT_SECONDARY))
+                                .width(Length::Fill)
+                                .align_x(Alignment::Center),
+                            button(text("›").size(12))
+                                .on_press(Message::StepLocalImport(1))
+                                .padding([3, 9])
+                                .style(theme::glass_button),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                        scrollable(thumbs).direction(scrollable::Direction::Horizontal(
+                            scrollable::Scrollbar::hidden(),
+                        )),
+                    ]
+                    .spacing(6),
+                )
+                .padding(8)
+                .width(Length::Fill)
+                .style(theme::inset_card),
+            );
+        }
 
         let mut camera_body = column![
             thin_slider(
@@ -4636,4 +5146,196 @@ fn main() -> iced::Result {
         .subscription(Pr2App::subscription)
         .window_size((1360.0, 820.0))
         .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_image_extension_filtering() {
+        assert!(is_supported_local_image(Path::new("photo.JPG")));
+        assert!(is_supported_local_image(Path::new("wallpaper.WebP")));
+        assert!(is_supported_local_image(Path::new("scan.TIFF")));
+        assert!(is_supported_local_image(Path::new("anim.gif")));
+        assert!(is_supported_local_image(Path::new("icon.bmp")));
+        assert!(!is_supported_local_image(Path::new("notes.txt")));
+        assert!(!is_supported_local_image(Path::new("archive.zip")));
+        assert!(!is_supported_local_image(Path::new("noext")));
+    }
+
+    #[test]
+    fn local_image_batch_decode_and_snapshot_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "pr2-local-import-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src = image::RgbImage::from_fn(320, 180, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        });
+        let png_path = dir.join("b_second.png");
+        let bmp_path = dir.join("a_first.bmp");
+        let jpg_path = dir.join("c_third.jpg");
+        let txt_path = dir.join("ignore.txt");
+        src.save(&png_path).unwrap();
+        src.save(&bmp_path).unwrap();
+        src.save(&jpg_path).unwrap();
+        std::fs::write(&txt_path, b"not an image").unwrap();
+        std::fs::create_dir_all(dir.join("subfolder.png")).unwrap();
+
+        let scanned = scan_folder_images(&dir);
+        assert_eq!(scanned, vec![bmp_path.clone(), png_path.clone(), jpg_path.clone()]);
+
+        let (items, selected, result) = build_local_import_batch(&scanned);
+        assert_eq!(items.len(), 3);
+        assert_eq!(selected, 0);
+        assert_eq!(items[0].name, "a_first.bmp");
+        let scene = result.expect("first bmp decodes");
+        assert_eq!(scene.layers.len(), 1);
+        assert!(!scene.has_real_depth());
+        assert_eq!((scene.layers[0].width, scene.layers[0].height), (320, 180));
+
+        // Corrupt first path falls back to a decodable sibling and still keeps valid thumbs.
+        let corrupt = dir.join("0_corrupt.png");
+        std::fs::write(&corrupt, b"broken bytes").unwrap();
+        let mut mixed = vec![corrupt];
+        mixed.extend(scanned.clone());
+        let (items2, _, result2) = build_local_import_batch(&mixed);
+        assert!(result2.is_ok());
+        assert_eq!(items2.len(), 3);
+
+        // Snapshot produces real color+depth PNGs that load via DepthEncoding::Auto.
+        let snap = snapshot_scene_for_history(&scene, &None, &None, RenderParams::default())
+            .expect("snapshot ok");
+        assert!(snap.bg_color.as_ref().unwrap().is_file());
+        assert!(snap.bg_depth.as_ref().unwrap().is_file());
+        let layer = load_layer_pair(
+            "Local Image",
+            snap.bg_color.as_ref().unwrap(),
+            snap.bg_depth.as_ref().unwrap(),
+            DepthEncoding::Auto,
+            false,
+        )
+        .expect("snapshot loads as color+depth pair");
+        assert_eq!((layer.width, layer.height), (320, 180));
+        assert!(layer.depth_f32.iter().all(|d| (*d - 0.5).abs() < 0.01));
+
+        let cmd = DaemonCommand::SetScenePair {
+            bg_color: snap.bg_color.clone(),
+            bg_depth: snap.bg_depth.clone(),
+            fg_color: snap.fg_color.clone(),
+            fg_depth: snap.fg_depth.clone(),
+            ai_color: snap.ai_color.clone(),
+            ai_depth: snap.ai_depth.clone(),
+            encoding: DepthEncoding::Auto,
+            params: RenderParams::default(),
+        };
+        let json = serde_json::to_string(&cmd).unwrap();
+        assert!(json.contains("\"cmd\":\"set_scene_pair\""));
+
+        if let Some(p) = snap.bg_color.as_ref().and_then(|p| p.parent()) {
+            let _ = std::fs::remove_dir_all(p);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "spawns pr2-daemon on the live desktop session; run explicitly"]
+    fn live_ipc_applies_flat_snapshot_scene() {
+        let rgba = image::RgbaImage::from_fn(640, 360, |x, y| {
+            image::Rgba([(x % 256) as u8, (y % 256) as u8, 200, 255])
+        });
+        let raw = rgba.into_raw();
+        let scene = SceneAsset {
+            name: "local_import_e2e.png".to_string(),
+            layers: vec![LayerAsset::from_flat_image("Local Image", 640, 360, raw)],
+            estimated_fov_deg: None,
+            ai_backfill: None,
+        };
+        let snap = snapshot_scene_for_history(&scene, &None, &None, RenderParams::default())
+            .expect("snapshot ok");
+        let cmd = DaemonCommand::SetScenePair {
+            bg_color: snap.bg_color.clone(),
+            bg_depth: snap.bg_depth.clone(),
+            fg_color: snap.fg_color.clone(),
+            fg_depth: snap.fg_depth.clone(),
+            ai_color: snap.ai_color.clone(),
+            ai_depth: snap.ai_depth.clone(),
+            encoding: DepthEncoding::Auto,
+            params: RenderParams::default(),
+        };
+
+        // Ensure no stale daemon is bound before starting our own.
+        let _ = send_ipc_command(&DaemonCommand::Shutdown);
+        std::thread::sleep(Duration::from_millis(1500));
+
+        let daemon_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/debug/pr2-daemon")
+            .canonicalize()
+            .expect("pr2-daemon built at target/debug/pr2-daemon");
+        let mut child = std::process::Command::new(&daemon_bin)
+            .args([
+                "--tech",
+                "mesh",
+                "--proj",
+                "perspective",
+                "--infill",
+                "telea",
+                "--fps",
+                "60",
+            ])
+            .spawn()
+            .expect("spawn pr2-daemon");
+
+        let mut delivered = false;
+        for _ in 0..75 {
+            if send_ipc_command(&cmd).is_ok() {
+                delivered = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        assert!(delivered, "SetScenePair IPC never reached daemon");
+
+        let mut matched = false;
+        for _ in 0..40 {
+            if let Ok(Some(resp)) = send_ipc_command(&DaemonCommand::GetStatus) {
+                if let Ok(st) = serde_json::from_str::<DaemonStatus>(resp.trim()) {
+                    if st.scene_name == "Custom Scene" && st.splat_count > 0 {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+
+        let _ = send_ipc_command(&DaemonCommand::Shutdown);
+        let mut exit_status = None;
+        for _ in 0..60 {
+            if let Ok(Some(s)) = child.try_wait() {
+                exit_status = Some(s);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if exit_status.is_none() {
+            let _ = child.kill();
+        }
+        assert!(matched, "daemon did not load imported scene via SetScenePair");
+        assert!(
+            exit_status.map(|s| s.success()).unwrap_or(false),
+            "daemon did not exit cleanly after restore"
+        );
+
+        if let Some(p) = snap.bg_color.as_ref().and_then(|p| p.parent()) {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
 }

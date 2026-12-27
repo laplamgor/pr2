@@ -1,0 +1,18 @@
+# Python dependencies for scripts/depth_pro2_export.py (excluding PyTorch itself).
+# Install into the project .venv so pr2-app finds .venv/bin/python automatically:
+#   python3 -m venv .venv
+#   .venv/bin/python -m pip install -r scripts/requirements-depth.txt
+#   CPU:  .venv/bin/python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+#   AMD:  .venv/bin/python -m pip install torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/rocm7.2 --extra-index-url https://pypi.org/simple
+#     (RX 9000 / RDNA 4 gfx1201 supported; bundles ROCm user-space libs so no system ROCm install needed)
+#   NVIDIA: use the matching cuXXX index from https://pytorch.org/get-started/locally/
+#
+# Headless OpenCV provides cv2.resize / medianBlur / distanceTransform / imwrite
+# without pulling Qt/X11 GUI libraries into the background export worker.
+
+numpy
+pillow
+opencv-python-headless
+
+# Apple's Depth Pro 2 package is not published on PyPI; install it from GitHub:
+#   .venv/bin/python -m pip install "git+https://github.com/apple-aiml-research/ml-depth-pro-2.git"
