@@ -6,6 +6,7 @@ use pr2_core::{
 };
 use pr2_platform::{DesktopHost, PlatformDesktopHost, PowerState};
 use pr2_render::{Pr2Renderer, verify_gpu_pipelines_for_scene};
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -186,7 +187,29 @@ fn spawn_ipc_server(
     Ok(())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn spawn_ipc_server(
+    tx: mpsc::Sender<(DaemonCommand, Option<mpsc::Sender<DaemonStatus>>)>,
+) -> Result<()> {
+    let pipe = ipc_endpoint();
+    pr2_platform::spawn_named_pipe_server(pipe, move |line| {
+        let cmd = serde_json::from_str::<DaemonCommand>(line).ok()?;
+        let wants_status = matches!(cmd, DaemonCommand::GetStatus);
+        if wants_status {
+            let (rtx, rrx) = mpsc::channel();
+            let _ = tx.send((cmd, Some(rtx)));
+            let status = rrx.recv_timeout(Duration::from_millis(500)).ok()?;
+            serde_json::to_string(&status).ok()
+        } else {
+            let _ = tx.send((cmd, None));
+            Some("{\"ok\":true}".to_string())
+        }
+    })?;
+    log::info!("IPC listening on {pipe}");
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
 fn spawn_ipc_server(
     _tx: mpsc::Sender<(DaemonCommand, Option<mpsc::Sender<DaemonStatus>>)>,
 ) -> Result<()> {
@@ -194,6 +217,14 @@ fn spawn_ipc_server(
 }
 
 fn run_daemon(args: CliArgs) -> Result<()> {
+    #[cfg(windows)]
+    {
+        if pr2_platform::send_named_pipe_request(ipc_endpoint(), r#"{"cmd":"shutdown"}"#).is_ok() {
+            log::info!("Requested existing pr2-daemon to shut down");
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+
     let (ipc_tx, ipc_rx): (
         mpsc::Sender<(DaemonCommand, Option<mpsc::Sender<DaemonStatus>>)>,
         Receiver<(DaemonCommand, Option<mpsc::Sender<DaemonStatus>>)>,
@@ -202,10 +233,12 @@ fn run_daemon(args: CliArgs) -> Result<()> {
 
     let mut host = PlatformDesktopHost::new()?;
     let (width, height) = host.drawable_size();
+    let monitor_viewports = host.monitor_viewports();
     log::info!(
-        "Desktop wallpaper host ready: {}x{} (tech={}, proj={}, infill={})",
+        "Desktop wallpaper host ready: {}x{}, monitors={:?} (tech={}, proj={}, infill={})",
         width,
         height,
+        monitor_viewports,
         args.params.tech.as_cli(),
         args.params.projection.as_cli(),
         args.params.infill.as_cli(),
@@ -232,6 +265,7 @@ fn run_daemon(args: CliArgs) -> Result<()> {
 
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("pr2_daemon_device"),
+        required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
         ..Default::default()
     }))
     .context("Failed to open GPU device")?;
@@ -398,7 +432,13 @@ fn run_daemon(args: CliArgs) -> Result<()> {
         }
 
         let power = host.query_power_state();
-        if !dirty && (manual_pause || power == PowerState::Occluded) {
+        if !dirty
+            && (manual_pause
+                || matches!(
+                    power,
+                    PowerState::Occluded | PowerState::FullscreenApp | PowerState::Sleeping
+                ))
+        {
             std::thread::sleep(Duration::from_millis(250));
             last_tick = Instant::now();
             continue;
@@ -462,17 +502,35 @@ fn run_daemon(args: CliArgs) -> Result<()> {
         };
 
         let view = frame.texture.create_view(&Default::default());
-        renderer.prepare_with_device(
-            &device,
-            &queue,
-            (width, height),
-            camera.offset(effective_breathing),
-            &free_cam,
-            &params,
-        );
-        let mut encoder = device.create_command_encoder(&Default::default());
-        renderer.render_scene(&mut encoder, &view, None, true);
-        queue.submit(Some(encoder.finish()));
+        let viewports = host.monitor_viewports();
+        let offset = camera.offset(effective_breathing);
+        if viewports.len() <= 1 && viewports.first().copied() == Some((0, 0, width, height)) {
+            renderer.prepare_with_device(
+                &device,
+                &queue,
+                (width, height),
+                offset,
+                &free_cam,
+                &params,
+            );
+            let mut encoder = device.create_command_encoder(&Default::default());
+            renderer.render_scene(&mut encoder, &view, None, true);
+            queue.submit(Some(encoder.finish()));
+        } else {
+            for (idx, &(vx, vy, vw, vh)) in viewports.iter().enumerate() {
+                renderer.prepare_with_device(
+                    &device,
+                    &queue,
+                    (vw, vh),
+                    offset,
+                    &free_cam,
+                    &params,
+                );
+                let mut encoder = device.create_command_encoder(&Default::default());
+                renderer.render_scene(&mut encoder, &view, Some((vx, vy, vw, vh)), idx == 0);
+                queue.submit(Some(encoder.finish()));
+            }
+        }
         frame.present();
 
         dirty = false;

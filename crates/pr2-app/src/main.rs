@@ -27,6 +27,7 @@ use pr2_core::{
 };
 use preview::PreviewProgram;
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::Command;
@@ -800,15 +801,26 @@ impl Pr2App {
             }
         };
 
+        let mut spawned = false;
         if send_ipc_command(&cmd).is_ok() {
             self.status_toast = "Updated live desktop wallpaper & saved to history".to_string();
         } else {
             match self.spawn_daemon() {
-                Ok(()) => self.status_toast = "Started pr2-daemon on desktop".to_string(),
+                Ok(()) => {
+                    spawned = true;
+                    self.status_toast = "Started pr2-daemon on desktop".to_string();
+                }
                 Err(e) => self.status_toast = format!("Launch failed: {e}"),
             }
         }
-        Task::perform(query_daemon_status(), Message::DaemonStatusUpdated)
+        if spawned {
+            Task::perform(
+                query_daemon_status_after_spawn(),
+                Message::DaemonStatusUpdated,
+            )
+        } else {
+            Task::perform(query_daemon_status(), Message::DaemonStatusUpdated)
+        }
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -912,6 +924,11 @@ impl Pr2App {
             Message::MousePressed(btn) => {
                 if self.nav == NavPage::Studio && !self.depth_pro2_running {
                     if self.params.camera_mode == CameraMode::Free3D {
+                        // Cursor moves are not forwarded while idle in Free3D, so
+                        // `last_cursor` may be stale from the previous drag. Sync it
+                        // before starting a new drag to avoid a jump/reset on the
+                        // first movement delta.
+                        self.last_cursor = load_latest_cursor();
                         self.drag_button = Some(btn);
                     } else if self.params.camera_mode == CameraMode::Wallpaper
                         && btn == iced::mouse::Button::Left
@@ -2160,6 +2177,12 @@ impl Pr2App {
         }
         if let Some((c, d)) = &self.fg_paths {
             cmd.arg("--fg-color").arg(c).arg("--fg-depth").arg(d);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
         }
         cmd.spawn()?;
         Ok(())
@@ -4353,16 +4376,31 @@ fn send_ipc_command(cmd: &DaemonCommand) -> anyhow::Result<Option<String>> {
             Some(resp)
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let line = serde_json::to_string(cmd)?;
+        pr2_platform::send_named_pipe_request(ipc_endpoint(), &line)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = cmd;
-        anyhow::bail!("Windows Named Pipe IPC client not wired yet")
+        anyhow::bail!("IPC client not supported on this platform")
     }
 }
 
 async fn query_daemon_status() -> Option<DaemonStatus> {
     let resp = send_ipc_command(&DaemonCommand::GetStatus).ok()??;
     serde_json::from_str(resp.trim()).ok()
+}
+
+async fn query_daemon_status_after_spawn() -> Option<DaemonStatus> {
+    for _ in 0..10 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if let Some(status) = query_daemon_status().await {
+            return Some(status);
+        }
+    }
+    None
 }
 
 fn find_python_runner(script_rel: &str) -> Option<(PathBuf, PathBuf)> {

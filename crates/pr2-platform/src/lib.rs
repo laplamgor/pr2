@@ -26,6 +26,11 @@ impl PowerState {
 pub trait DesktopHost: HasWindowHandle + HasDisplayHandle {
     /// Physical backing pixel dimensions `(width, height)`.
     fn drawable_size(&self) -> (u32, u32);
+    /// Sub-viewports `(x, y, width, height)` in drawable pixel space, one per monitor.
+    fn monitor_viewports(&self) -> Vec<(u32, u32, u32, u32)> {
+        let (w, h) = self.drawable_size();
+        vec![(0, 0, w, h)]
+    }
     /// Maximum display refresh rate in Hz (e.g. 60, 120 ProMotion).
     fn max_refresh_rate(&self) -> u32 {
         60
@@ -48,8 +53,7 @@ pub use macos::{
 #[cfg(target_os = "windows")]
 pub mod windows;
 #[cfg(target_os = "windows")]
-pub use windows::{Win11DesktopHost as PlatformDesktopHost, primary_screen_size};
-#[cfg(target_os = "windows")]
-pub fn primary_refresh_rate_hz() -> u32 {
-    60
-}
+pub use windows::{
+    Win11DesktopHost as PlatformDesktopHost, primary_refresh_rate_hz, primary_screen_size,
+    send_named_pipe_request, spawn_named_pipe_server,
+};
