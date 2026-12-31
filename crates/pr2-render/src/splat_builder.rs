@@ -1,5 +1,5 @@
 use bytemuck::{Pod, Zeroable};
-use pr2_core::{InfillMode, LayerAsset};
+use pr2_core::{Foreground3dAsset, InfillMode, LayerAsset};
 
 /// 64-byte world-space oriented 3D Gaussian surfel (`flags = 0.0` real, `1.0` infill).
 #[repr(C)]
@@ -19,6 +19,33 @@ pub struct GaussianSplat {
 
 pub const FLAG_REAL: f32 = 0.0;
 pub const FLAG_INFILL: f32 = 1.0;
+pub const FLAG_WORLD3D: f32 = 2.0;
+
+/// Pack a normalized true-3DGS `.ply` foreground asset into `GaussianSplat` records
+/// tagged with `FLAG_WORLD3D` for full 3D EWA covariance projection in `splat_project.wgsl`.
+pub fn build_world3d_splats(fg: &Foreground3dAsset, max_splats: usize) -> Vec<GaussianSplat> {
+    if fg.splats.is_empty() || max_splats == 0 {
+        return Vec::new();
+    }
+    let total = fg.splats.len();
+    let count = total.min(max_splats);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let idx = if total > max_splats {
+            (i as u64 * total as u64 / max_splats as u64) as usize
+        } else {
+            i
+        };
+        let s = &fg.splats[idx];
+        out.push(GaussianSplat {
+            pos_alpha: [s.pos[0], s.pos[1], s.pos[2], s.alpha],
+            u_axis_depth: [s.u_axis[0], s.u_axis[1], s.u_axis[2], s.w_scale],
+            v_axis_scale: [s.v_axis[0], s.v_axis[1], s.v_axis[2], 1.0],
+            color_flags: [s.color[0], s.color[1], s.color[2], FLAG_WORLD3D],
+        });
+    }
+    out
+}
 
 #[inline]
 fn srgb_to_linear_u8(v: u8) -> f32 {
@@ -1465,5 +1492,31 @@ mod tests {
             (r_lo - r_hi).abs() < 1e-4,
             "infill world radius should stay constant across resolutions: {r_lo} vs {r_hi}"
         );
+    }
+
+    #[test]
+    fn world3d_splats_pack_flag_and_respect_cap() {
+        let splats = (0..10)
+            .map(|i| pr2_core::WorldSplat {
+                pos: [i as f32 * 0.1, 0.0, 0.0],
+                u_axis: [0.02, 0.0, 0.0],
+                v_axis: [0.0, 0.02, 0.0],
+                w_scale: 0.01,
+                color: [0.5, 0.25, 0.75],
+                alpha: 0.9,
+            })
+            .collect();
+        let fg = Foreground3dAsset {
+            name: "test.ply".into(),
+            source_path: None,
+            splats,
+        };
+        let packed = build_world3d_splats(&fg, 4);
+        assert_eq!(packed.len(), 4);
+        for p in &packed {
+            assert_eq!(p.color_flags[3], FLAG_WORLD3D);
+            assert!((p.u_axis_depth[3] - 0.01).abs() < 1e-6);
+            assert!((p.pos_alpha[3] - 0.9).abs() < 1e-6);
+        }
     }
 }

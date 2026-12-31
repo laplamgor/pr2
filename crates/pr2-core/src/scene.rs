@@ -1,3 +1,4 @@
+use crate::ply::{Foreground3dAsset, Foreground3dTransform};
 use anyhow::{Context, Result};
 use image::{DynamicImage, GenericImageView};
 use serde::{Deserialize, Serialize};
@@ -277,6 +278,12 @@ pub struct RenderParams {
     pub motion_scale: f32,
     /// Target frame cap when actively animating (`0` = hardware max refresh rate).
     pub target_fps: u32,
+    /// Enable the experimental true-3DGS `.ply` foreground layer over the 2.5D background.
+    #[serde(default)]
+    pub fg_3d_enabled: bool,
+    /// Transform applied to the experimental true-3DGS `.ply` foreground layer.
+    #[serde(default)]
+    pub fg_3d_transform: Foreground3dTransform,
 }
 
 fn default_pivot_uv() -> [f32; 2] {
@@ -315,6 +322,8 @@ impl Default for RenderParams {
             breathing: 0.0,
             motion_scale: 1.0,
             target_fps: 0,
+            fg_3d_enabled: false,
+            fg_3d_transform: Foreground3dTransform::default(),
         }
     }
 }
@@ -440,6 +449,8 @@ pub struct SceneAsset {
     pub estimated_fov_deg: Option<f32>,
     /// AI-inpainted hidden background layer for Free3D disocclusion.
     pub ai_backfill: Option<AiBackfill>,
+    /// Optional true-3DGS `.ply` foreground asset (Hybrid 2-Layer Mode).
+    pub fg_3d: Option<Foreground3dAsset>,
 }
 
 impl SceneAsset {
@@ -638,6 +649,7 @@ pub fn load_scene_from_dir(dir: &Path) -> Result<(SceneAsset, RenderParams)> {
             layers,
             estimated_fov_deg: None,
             ai_backfill: None,
+            fg_3d: None,
         },
         manifest.params,
     ))
@@ -912,6 +924,7 @@ pub fn build_procedural_demo_scene() -> SceneAsset {
         )],
         estimated_fov_deg: None,
         ai_backfill: None,
+        fg_3d: None,
     }
 }
 
@@ -966,6 +979,7 @@ mod tests {
             layers: vec![layer],
             estimated_fov_deg: None,
             ai_backfill: None,
+            fg_3d: None,
         };
         assert!(!scene.has_real_depth());
     }

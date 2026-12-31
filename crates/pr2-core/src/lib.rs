@@ -1,5 +1,6 @@
 pub mod booru;
 pub mod camera;
+pub mod ply;
 pub mod sources;
 pub mod ipc;
 pub mod scene;
@@ -9,6 +10,7 @@ pub use camera::{
     CameraMatrices, FreeCamera, ParallaxCamera, build_camera_matrices, perspective_ray_scale,
 };
 pub use ipc::{DaemonCommand, DaemonStatus, ipc_endpoint};
+pub use ply::{Foreground3dAsset, Foreground3dTransform, WorldSplat, load_3dgs_ply};
 pub use scene::{
     AiBackfill, CameraMode, DepthEncoding, DisplayMode, InfillMode, LayerAsset, LayerSpec,
     ProjectionMode, RenderParams, SceneAsset, SceneManifest, SplatTech, build_demo_scene,

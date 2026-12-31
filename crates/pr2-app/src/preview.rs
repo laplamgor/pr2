@@ -57,6 +57,7 @@ impl shader::Primitive for PreviewPrimitive {
         if pipeline.uploaded_version != self.scene_version
             || pipeline.renderer.uploaded_infill != self.params.infill
             || pipeline.renderer.uploaded_ai_infill != self.params.ai_infill
+            || pipeline.renderer.uploaded_fg_3d_enabled != self.params.fg_3d_enabled
         {
             pipeline.renderer.upload_scene(
                 device,
@@ -64,6 +65,7 @@ impl shader::Primitive for PreviewPrimitive {
                 &self.scene,
                 self.params.infill,
                 self.params.ai_infill,
+                self.params.fg_3d_enabled,
             );
             pipeline.uploaded_version = self.scene_version;
         }

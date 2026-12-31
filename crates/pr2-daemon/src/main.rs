@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use pr2_core::{
     DaemonCommand, DaemonStatus, DepthEncoding, FreeCamera, InfillMode, ParallaxCamera,
     ProjectionMode, RenderParams, SceneAsset, SplatTech, build_demo_scene, ipc_endpoint,
-    load_layer_pair,
+    load_3dgs_ply, load_layer_pair,
 };
 use pr2_platform::{DesktopHost, PlatformDesktopHost, PowerState};
 use pr2_render::{Pr2Renderer, verify_gpu_pipelines_for_scene};
@@ -21,6 +21,7 @@ struct CliArgs {
     bg_depth: Option<PathBuf>,
     fg_color: Option<PathBuf>,
     fg_depth: Option<PathBuf>,
+    fg_ply: Option<PathBuf>,
 }
 
 fn parse_args() -> CliArgs {
@@ -34,6 +35,7 @@ fn parse_args() -> CliArgs {
         bg_depth: None,
         fg_color: None,
         fg_depth: None,
+        fg_ply: None,
     };
 
     while let Some(arg) = args.next() {
@@ -85,6 +87,12 @@ fn parse_args() -> CliArgs {
             "--bg-depth" => out.bg_depth = args.next().map(PathBuf::from),
             "--color" | "--fg-color" => out.fg_color = args.next().map(PathBuf::from),
             "--depth" | "--fg-depth" => out.fg_depth = args.next().map(PathBuf::from),
+            "--fg-ply" => {
+                out.fg_ply = args.next().map(PathBuf::from);
+                if out.fg_ply.is_some() {
+                    out.params.fg_3d_enabled = true;
+                }
+            }
             "--width" => out.width = args.next().and_then(|s| s.parse::<u32>().ok()),
             "--height" => out.height = args.next().and_then(|s| s.parse::<u32>().ok()),
             _ => {}
@@ -100,8 +108,16 @@ fn load_scene_from_paths(
     fg_depth: Option<PathBuf>,
     ai_color: Option<PathBuf>,
     ai_depth: Option<PathBuf>,
+    fg_ply: Option<PathBuf>,
     encoding: DepthEncoding,
 ) -> Result<SceneAsset> {
+    let fg_3d = fg_ply.and_then(|p| match load_3dgs_ply(&p) {
+        Ok(asset) => Some(asset),
+        Err(err) => {
+            log::warn!("Failed to load 3DGS foreground PLY {}: {err:#}", p.display());
+            None
+        }
+    });
     let mut layers = Vec::new();
     if let (Some(c), Some(d)) = (bg_color, bg_depth) {
         layers.push(load_layer_pair("Background", &c, &d, encoding, false)?);
@@ -117,7 +133,9 @@ fn load_scene_from_paths(
         )?);
     }
     if layers.is_empty() {
-        Ok(build_demo_scene())
+        let mut demo = build_demo_scene();
+        demo.fg_3d = fg_3d;
+        Ok(demo)
     } else {
         let ai_backfill = match (ai_color, ai_depth) {
             (Some(c), Some(d)) => load_layer_pair(
@@ -139,6 +157,7 @@ fn load_scene_from_paths(
             layers,
             estimated_fov_deg: None,
             ai_backfill,
+            fg_3d,
         })
     }
 }
@@ -313,6 +332,7 @@ fn run_daemon(args: CliArgs) -> Result<()> {
         args.fg_depth,
         None,
         None,
+        args.fg_ply,
         DepthEncoding::Auto,
     )?;
     renderer.upload_scene(
@@ -321,6 +341,7 @@ fn run_daemon(args: CliArgs) -> Result<()> {
         &current_scene,
         args.params.infill,
         args.params.ai_infill,
+        args.params.fg_3d_enabled,
     );
 
     let mut params = args.params;
@@ -338,8 +359,9 @@ fn run_daemon(args: CliArgs) -> Result<()> {
         while let Ok((cmd, reply)) = ipc_rx.try_recv() {
             match cmd {
                 DaemonCommand::UpdateParams { params: p } => {
-                    let infill_changed =
-                        p.infill != params.infill || p.ai_infill != params.ai_infill;
+                    let infill_changed = p.infill != params.infill
+                        || p.ai_infill != params.ai_infill
+                        || p.fg_3d_enabled != params.fg_3d_enabled;
                     params = p;
                     params.camera_mode = pr2_core::CameraMode::Wallpaper;
                     if infill_changed {
@@ -349,6 +371,7 @@ fn run_daemon(args: CliArgs) -> Result<()> {
                             &current_scene,
                             params.infill,
                             params.ai_infill,
+                            params.fg_3d_enabled,
                         );
                     }
                     dirty = true;
@@ -360,6 +383,7 @@ fn run_daemon(args: CliArgs) -> Result<()> {
                     fg_depth,
                     ai_color,
                     ai_depth,
+                    fg_ply,
                     encoding,
                     params: p,
                 } => {
@@ -372,6 +396,7 @@ fn run_daemon(args: CliArgs) -> Result<()> {
                         fg_depth,
                         ai_color,
                         ai_depth,
+                        fg_ply,
                         encoding,
                     ) {
                         Ok(scene) => {
@@ -381,6 +406,7 @@ fn run_daemon(args: CliArgs) -> Result<()> {
                                 &scene,
                                 params.infill,
                                 params.ai_infill,
+                                params.fg_3d_enabled,
                             );
                             current_scene = scene;
                             dirty = true;
@@ -392,7 +418,14 @@ fn run_daemon(args: CliArgs) -> Result<()> {
                     params = p;
                     params.camera_mode = pr2_core::CameraMode::Wallpaper;
                     let demo = build_demo_scene();
-                    renderer.upload_scene(&device, &queue, &demo, params.infill, params.ai_infill);
+                    renderer.upload_scene(
+                        &device,
+                        &queue,
+                        &demo,
+                        params.infill,
+                        params.ai_infill,
+                        params.fg_3d_enabled,
+                    );
                     current_scene = demo;
                     dirty = true;
                 }
@@ -564,6 +597,7 @@ fn main() -> Result<()> {
             args.fg_depth,
             None,
             None,
+            args.fg_ply,
             DepthEncoding::Auto,
         )?;
         let w = args.width.unwrap_or(scene.layers[0].width);

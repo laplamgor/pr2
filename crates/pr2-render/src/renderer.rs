@@ -1,13 +1,14 @@
 use crate::mesh_builder::{MeshVertex, build_surface_mesh, build_surface_mesh_with_grid};
 use crate::splat_builder::{
     GaussianSplat, build_cliff_and_infill_splats, build_cliff_and_infill_splats_with_grid,
-    build_layer_splats,
+    build_layer_splats, build_world3d_splats,
 };
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use pr2_core::{
-    CameraMode, FreeCamera, InfillMode, LayerAsset, ProjectionMode, RenderParams, SceneAsset,
-    SplatTech, build_camera_matrices, build_demo_scene, perspective_ray_scale,
+    CameraMode, Foreground3dTransform, FreeCamera, InfillMode, LayerAsset, ProjectionMode,
+    RenderParams, SceneAsset, SplatTech, build_camera_matrices, build_demo_scene,
+    perspective_ray_scale,
 };
 use std::path::Path;
 use std::time::Instant;
@@ -71,6 +72,54 @@ struct GpuLayer {
     splat_draw_bg: wgpu::BindGroup,
     splat_count: u32,
     hybrid: Option<HybridMeshGpu>,
+    is_world3d: bool,
+}
+
+/// Column-major 4x4 matrix multiplication (`a * b`).
+pub fn mul_mat4(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    let mut out = [[0.0f32; 4]; 4];
+    for c in 0..4 {
+        for r in 0..4 {
+            out[c][r] = a[0][r] * b[c][0]
+                + a[1][r] * b[c][1]
+                + a[2][r] * b[c][2]
+                + a[3][r] * b[c][3];
+        }
+    }
+    out
+}
+
+/// Column-major model matrix `T * Ry(yaw) * Rx(pitch) * S(scale)` for the 3DGS foreground layer.
+pub fn fg_model_matrix(t: Foreground3dTransform) -> [[f32; 4]; 4] {
+    let s = t.scale.max(0.01);
+    let (sy, cy) = t.yaw_deg.to_radians().sin_cos();
+    let (sp, cp) = t.pitch_deg.to_radians().sin_cos();
+
+    let mat_t = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [t.offset[0], t.offset[1], t.offset[2], 1.0],
+    ];
+    let mat_ry = [
+        [cy, 0.0, -sy, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [sy, 0.0, cy, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let mat_rx = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, cp, sp, 0.0],
+        [0.0, -sp, cp, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let mat_s = [
+        [s, 0.0, 0.0, 0.0],
+        [0.0, s, 0.0, 0.0],
+        [0.0, 0.0, s, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    mul_mat4(mat_t, mul_mat4(mat_ry, mul_mat4(mat_rx, mat_s)))
 }
 
 struct SplatScratch {
@@ -102,12 +151,14 @@ pub struct Pr2Renderer {
     layers: Vec<GpuLayer>,
     scratch: Option<SplatScratch>,
     active_tech: SplatTech,
+    hide_world3d: bool,
     pub scene_name: String,
     pub total_splats: usize,
     pub total_cliff_splats: usize,
     pub total_mesh_triangles: usize,
     pub uploaded_infill: InfillMode,
     pub uploaded_ai_infill: bool,
+    pub uploaded_fg_3d_enabled: bool,
 }
 
 impl Pr2Renderer {
@@ -498,12 +549,14 @@ impl Pr2Renderer {
             layers: Vec::new(),
             scratch: None,
             active_tech: SplatTech::MeshHybrid,
+            hide_world3d: false,
             scene_name: String::new(),
             total_splats: 0,
             total_cliff_splats: 0,
             total_mesh_triangles: 0,
             uploaded_infill: InfillMode::Diffusion,
             uploaded_ai_infill: false,
+            uploaded_fg_3d_enabled: false,
         }
     }
 
@@ -514,6 +567,7 @@ impl Pr2Renderer {
         scene: &SceneAsset,
         infill: InfillMode,
         ai_infill: bool,
+        fg_3d_enabled: bool,
     ) {
         self.layers.clear();
         self.total_splats = 0;
@@ -522,6 +576,7 @@ impl Pr2Renderer {
         self.scene_name = scene.name.clone();
         self.uploaded_infill = infill;
         self.uploaded_ai_infill = ai_infill;
+        self.uploaded_fg_3d_enabled = fg_3d_enabled;
 
         // When AI backfill is enabled and available, render it first (behind all
         // original layers) WITH the selected 3DGS infill mode so Diffusion/Telea/
@@ -552,6 +607,27 @@ impl Pr2Renderer {
                 self.total_mesh_triangles += (h.index_count / 3) as usize;
             }
             self.layers.push(gpu_layer);
+        }
+
+        // Optional experimental true-3DGS `.ply` foreground layer rendered after 2.5D layers.
+        if fg_3d_enabled {
+            if let Some(ref fg) = scene.fg_3d {
+                let device_max = ((device.limits().max_storage_buffer_binding_size as usize)
+                    / std::mem::size_of::<GaussianSplat>())
+                .max(1);
+                let splats = build_world3d_splats(fg, device_max.min(800_000));
+                if !splats.is_empty() {
+                    let ref_tex_size = scene
+                        .layers
+                        .first()
+                        .map(|l| [l.width as f32, l.height as f32])
+                        .unwrap_or([1280.0, 720.0]);
+                    let mut gpu_fg = self.upload_splat_vec(device, ref_tex_size, &splats, None);
+                    gpu_fg.is_world3d = true;
+                    self.total_splats += gpu_fg.splat_count as usize;
+                    self.layers.push(gpu_fg);
+                }
+            }
         }
     }
 
@@ -781,6 +857,7 @@ impl Pr2Renderer {
             splat_draw_bg,
             splat_count,
             hybrid,
+            is_world3d: false,
         }
     }
 
@@ -861,6 +938,7 @@ impl Pr2Renderer {
         let canvas_aspect = canvas_size[0] / canvas_size[1];
 
         let is_original_2d = params.camera_mode == CameraMode::Original2D;
+        self.hide_world3d = is_original_2d;
         let eff_strength = if is_original_2d { 0.0 } else { params.strength };
         let eff_display_mode = if is_original_2d {
             0
@@ -888,8 +966,16 @@ impl Pr2Renderer {
                 params.pivot_uv,
             );
             last_base_dist = mats.base_dist;
+            let (view, tech_u32) = if layer.is_world3d {
+                (
+                    mul_mat4(mats.view, fg_model_matrix(params.fg_3d_transform)),
+                    SplatTech::Ewa3dgs.as_u32(),
+                )
+            } else {
+                (mats.view, params.tech.as_u32())
+            };
             let splat_u = SplatUniforms {
-                view: mats.view,
+                view,
                 proj: mats.proj,
                 eye_pos: [
                     mats.eye_pos[0],
@@ -903,7 +989,7 @@ impl Pr2Renderer {
                 focus: params.focus,
                 splat_scale: params.splat_scale,
                 dof_strength: params.dof_strength,
-                tech: params.tech.as_u32(),
+                tech: tech_u32,
                 display_mode: eff_display_mode,
                 depth_bias: 0.014,
                 is_ortho: u32::from(params.projection == ProjectionMode::Orthographic),
@@ -968,6 +1054,9 @@ impl Pr2Renderer {
         };
 
         for layer in &self.layers {
+            if layer.is_world3d && self.hide_world3d {
+                continue;
+            }
             let use_hybrid = self.active_tech == SplatTech::MeshHybrid && layer.hybrid.is_some();
 
             if use_hybrid {
@@ -1227,7 +1316,7 @@ pub fn verify_gpu_pipelines_for_scene(
     let view = tex.create_view(&Default::default());
 
     let mut renderer = Pr2Renderer::new(&device, format);
-    renderer.upload_scene(&device, &queue, scene, infill, false);
+    renderer.upload_scene(&device, &queue, scene, infill, false, false);
     let base_params = RenderParams {
         infill,
         ..RenderParams::default()
@@ -1374,4 +1463,40 @@ pub fn verify_gpu_pipelines_for_scene(
         free3d_ms,
         lit_pixels,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fg_model_matrix_applies_translation_and_scale() {
+        let t = Foreground3dTransform {
+            scale: 2.0,
+            offset: [1.0, -0.5, 0.35],
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+        };
+        let m = fg_model_matrix(t);
+        assert!((m[0][0] - 2.0).abs() < 1e-6);
+        assert!((m[1][1] - 2.0).abs() < 1e-6);
+        assert!((m[2][2] - 2.0).abs() < 1e-6);
+        assert!((m[3][0] - 1.0).abs() < 1e-6);
+        assert!((m[3][1] + 0.5).abs() < 1e-6);
+        assert!((m[3][2] - 0.35).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fg_model_matrix_yaw_rotates_x_to_neg_z() {
+        let t = Foreground3dTransform {
+            scale: 1.0,
+            offset: [0.0, 0.0, 0.0],
+            yaw_deg: 90.0,
+            pitch_deg: 0.0,
+        };
+        let m = fg_model_matrix(t);
+        // Column 0 is Ry(90°) * (1, 0, 0) = (0, 0, -1).
+        assert!(m[0][0].abs() < 1e-5);
+        assert!((m[0][2] + 1.0).abs() < 1e-5);
+    }
 }

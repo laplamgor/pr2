@@ -20,10 +20,10 @@ use pr2_core::sources::{
 };
 use pr2_core::{
     AiBackfill, AppStorage, BrowseHistoryItem, CameraMode, DaemonCommand, DaemonStatus,
-    DepthEncoding, DisplayMode, FreeCamera, InfillMode, LayerAsset, ParallaxCamera,
-    ProjectionMode, RenderParams, SceneAsset, SearchHistoryItem, SmartAlbum, SplatTech,
-    TagSuggestion, ThumbDiskCache, WallpaperHistoryItem, build_demo_scene, demo_scene_dir,
-    ipc_endpoint, load_layer_pair, scenes_dir,
+    DepthEncoding, DisplayMode, Foreground3dAsset, Foreground3dTransform, FreeCamera, InfillMode,
+    LayerAsset, ParallaxCamera, ProjectionMode, RenderParams, SceneAsset, SearchHistoryItem,
+    SmartAlbum, SplatTech, TagSuggestion, ThumbDiskCache, WallpaperHistoryItem, build_demo_scene,
+    demo_scene_dir, ipc_endpoint, load_3dgs_ply, load_layer_pair, scenes_dir,
 };
 use preview::PreviewProgram;
 use std::collections::{HashMap, HashSet};
@@ -76,6 +76,7 @@ enum InspectorSection {
     Camera,
     Infill,
     Dof,
+    Fg3d,
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +161,23 @@ enum Message {
     CleanUnusedInpaintModels,
     RefreshInpaintModels,
 
+    // Experimental Hybrid 2-Layer Mode (3DGS `.ply` Foreground / FLiTo)
+    ToggleFg3d,
+    ImportFgPly,
+    FgPlyLoaded(Result<(PathBuf, Foreground3dAsset), String>),
+    GenerateFlitoFg,
+    FlitoFgDone(Result<(PathBuf, Foreground3dAsset), String>),
+    SetupFlito,
+    SetupFlitoDone(Result<String, String>),
+    ClearFg3d,
+    SetFg3dScale(f32),
+    SetFg3dOffsetX(f32),
+    SetFg3dOffsetY(f32),
+    SetFg3dOffsetZ(f32),
+    SetFg3dYaw(f32),
+    SetFg3dPitch(f32),
+    ResetFg3dTransform,
+
     // Booru Grid & Filter Controls
     SetSearchQuery(String),
     ApplyTagSuggestion(String),
@@ -238,6 +256,7 @@ struct Pr2App {
     sec_camera: bool,
     sec_infill: bool,
     sec_dof: bool,
+    sec_fg3d: bool,
     hud_visible: bool,
     info_open: bool,
     filters_open: bool,
@@ -267,6 +286,8 @@ struct Pr2App {
     daemon_status: Option<DaemonStatus>,
     depth_pro2_running: bool,
     inpaint_running: bool,
+    flito_running: bool,
+    fg_ply_path: Option<PathBuf>,
     selected_depth_model: String,
     depth_models: Vec<ModelPresetInfo>,
     selected_inpaint_model: String,
@@ -551,6 +572,7 @@ impl Pr2App {
                 sec_camera: true,
                 sec_infill: true,
                 sec_dof: true,
+                sec_fg3d: true,
                 hud_visible: true,
                 info_open: true,
                 filters_open: false,
@@ -578,6 +600,8 @@ impl Pr2App {
                 daemon_status: None,
                 depth_pro2_running: false,
                 inpaint_running: false,
+                flito_running: false,
+                fg_ply_path: None,
                 selected_depth_model: default_model,
                 depth_models,
                 selected_inpaint_model: default_inpaint_model,
@@ -846,6 +870,7 @@ impl Pr2App {
                 fg_depth: fg_pair.as_ref().map(|(_, d)| d.clone()),
                 ai_color: snap.as_ref().and_then(|s| s.ai_color.clone()),
                 ai_depth: snap.as_ref().and_then(|s| s.ai_depth.clone()),
+                fg_ply: self.fg_ply_path.clone(),
                 encoding: DepthEncoding::Auto,
                 params: self.params,
             }
@@ -931,6 +956,7 @@ impl Pr2App {
                     InspectorSection::Camera => self.sec_camera = !self.sec_camera,
                     InspectorSection::Infill => self.sec_infill = !self.sec_infill,
                     InspectorSection::Dof => self.sec_dof = !self.sec_dof,
+                    InspectorSection::Fg3d => self.sec_fg3d = !self.sec_fg3d,
                 }
                 Task::none()
             }
@@ -1086,7 +1112,11 @@ impl Pr2App {
                         self.fps_sample_at = now;
                     }
                 }
-                if self.depth_pro2_running || self.inpaint_running || self.downloading_model.is_some() {
+                if self.depth_pro2_running
+                    || self.inpaint_running
+                    || self.flito_running
+                    || self.downloading_model.is_some()
+                {
                     self.spinner_frame = self.spinner_frame.wrapping_add(1);
                     if let Some(pf) = &self.depth_progress_file {
                         if let Some((pct, stage)) = read_progress_file(pf) {
@@ -1319,6 +1349,7 @@ impl Pr2App {
                             layers: vec![layer],
                             estimated_fov_deg: None,
                             ai_backfill: None,
+                            fg_3d: None,
                         });
                         self.scene_version += 1;
                         self.rebuild_2d_handle();
@@ -1344,7 +1375,7 @@ impl Pr2App {
                 Task::none()
             }
             Message::GenerateDepthPro2 => {
-                if self.depth_pro2_running || self.inpaint_running {
+                if self.depth_pro2_running || self.inpaint_running || self.flito_running {
                     return Task::none();
                 }
                 let Some((python, script)) = find_depth_pro2_runner() else {
@@ -1449,7 +1480,11 @@ impl Pr2App {
                 Task::none()
             }
             Message::DownloadDepthModel(model_id) => {
-                if self.downloading_model.is_some() || self.depth_pro2_running || self.inpaint_running {
+                if self.downloading_model.is_some()
+                    || self.depth_pro2_running
+                    || self.inpaint_running
+                    || self.flito_running
+                {
                     return Task::none();
                 }
                 let Some((python, script)) = find_depth_pro2_runner() else {
@@ -1686,6 +1721,213 @@ impl Pr2App {
             }
             Message::RefreshInpaintModels => {
                 self.inpaint_models = scan_inpaint_models();
+                Task::none()
+            }
+
+            // --- Experimental Hybrid 2-Layer Mode (3DGS `.ply` Foreground / FLiTo) ---
+            Message::ToggleFg3d => {
+                self.params.fg_3d_enabled = !self.params.fg_3d_enabled;
+                self.push_live_params();
+                self.status_toast = if self.params.fg_3d_enabled && self.scene.fg_3d.is_none() {
+                    "3D Foreground enabled — import a .ply or run FLiTo (Local)".to_string()
+                } else if self.params.fg_3d_enabled {
+                    "3D Foreground enabled".to_string()
+                } else {
+                    "3D Foreground hidden".to_string()
+                };
+                Task::none()
+            }
+            Message::ImportFgPly => Task::perform(
+                async move {
+                    let handle = rfd::AsyncFileDialog::new()
+                        .set_title("Import 3DGS Foreground (.ply)")
+                        .add_filter("3D Gaussian Splat (.ply)", &["ply"])
+                        .pick_file()
+                        .await?;
+                    let path = handle.path().to_path_buf();
+                    let p_clone = path.clone();
+                    let res = tokio::task::spawn_blocking(move || load_3dgs_ply(&p_clone))
+                        .await
+                        .map_err(|e| format!("PLY task failed: {e}"))
+                        .and_then(|r| r.map_err(|e| format!("{e:#}")))
+                        .map(|asset| (path, asset));
+                    Some(res)
+                },
+                |opt| match opt {
+                    Some(res) => Message::FgPlyLoaded(res),
+                    None => Message::FgPlyLoaded(Err(String::new())),
+                },
+            ),
+            Message::FgPlyLoaded(result) => {
+                match result {
+                    Ok((path, asset)) => {
+                        let count = asset.splats.len();
+                        let name = asset.name.clone();
+                        let mut next = (*self.scene).clone();
+                        next.fg_3d = Some(asset);
+                        self.scene = Arc::new(next);
+                        self.scene_version += 1;
+                        self.fg_ply_path = Some(path);
+                        self.params.fg_3d_enabled = true;
+                        self.push_live_params();
+                        self.status_toast = format!("Loaded 3DGS FG: {name} ({count} splats)");
+                    }
+                    Err(e) if !e.is_empty() => {
+                        self.status_toast = format!("Failed to load .ply: {e}");
+                    }
+                    Err(_) => {}
+                }
+                Task::none()
+            }
+            Message::GenerateFlitoFg => {
+                if self.flito_running || self.depth_pro2_running || self.inpaint_running {
+                    return Task::none();
+                }
+                let Some((python, script)) = find_flito_runner() else {
+                    let msg = "FLiTo runner not found (scripts/flito_fg_export.py)".to_string();
+                    self.depth_error = Some(msg.clone());
+                    self.status_toast = msg;
+                    return Task::none();
+                };
+                if self.scene.layers.is_empty() {
+                    self.status_toast = "Load an image in Studio first.".to_string();
+                    return Task::none();
+                }
+                let job_dir = scenes_dir().join("flito_job");
+                let out_path = scenes_dir().join("flito_fg_latest.ply");
+                let progress_file = job_dir.join("progress.txt");
+                let scene = Arc::clone(&self.scene);
+                self.flito_running = true;
+                self.depth_error = None;
+                self.depth_progress = 4.0;
+                self.depth_stage = "Starting FLiTo Hybrid...".to_string();
+                self.depth_started_at = Some(Instant::now());
+                self.depth_progress_file = Some(progress_file.clone());
+                self.status_toast = "Running FLiTo Hybrid (auto-start + 3DGS foreground)...".to_string();
+                Task::perform(
+                    run_flito_fg_job(python, script, scene, job_dir, out_path, progress_file),
+                    Message::FlitoFgDone,
+                )
+            }
+            Message::FlitoFgDone(result) => {
+                self.flito_running = false;
+                self.depth_progress_file = None;
+                self.depth_progress = 0.0;
+                self.depth_stage.clear();
+                match result {
+                    Ok((path, asset)) => {
+                        let count = asset.splats.len();
+                        let name = asset.name.clone();
+                        let mut next = (*self.scene).clone();
+                        next.fg_3d = Some(asset);
+                        self.scene = Arc::new(next);
+                        self.scene_version += 1;
+                        self.fg_ply_path = Some(path);
+                        self.params.fg_3d_enabled = true;
+                        self.params.tech = SplatTech::MeshHybrid;
+                        if self.params.camera_mode == CameraMode::Original2D {
+                            self.params.camera_mode = CameraMode::Wallpaper;
+                        }
+                        self.depth_error = None;
+                        self.push_live_params();
+                        self.status_toast = format!("FLiTo Hybrid ready: {name} ({count} splats)");
+                    }
+                    Err(err) => {
+                        let first_line = err.lines().next().unwrap_or(&err);
+                        self.depth_error = Some(err.clone());
+                        self.status_toast = format!("FLiTo export failed: {first_line}");
+                        log::warn!("FLiTo export error:\n{err}");
+                    }
+                }
+                Task::none()
+            }
+            Message::SetupFlito => {
+                if self.flito_running || self.depth_pro2_running || self.inpaint_running {
+                    return Task::none();
+                }
+                let Some((python, script)) = find_flito_runner() else {
+                    let msg = "FLiTo runner not found (scripts/flito_fg_export.py)".to_string();
+                    self.depth_error = Some(msg.clone());
+                    self.status_toast = msg;
+                    return Task::none();
+                };
+                let job_dir = scenes_dir().join("flito_job");
+                let progress_file = job_dir.join("progress.txt");
+                self.flito_running = true;
+                self.depth_error = None;
+                self.depth_progress = 5.0;
+                self.depth_stage = "Starting FLiTo local setup...".to_string();
+                self.depth_started_at = Some(Instant::now());
+                self.depth_progress_file = Some(progress_file.clone());
+                self.status_toast = "Setting up apple-aiml-research/ml-flito locally...".to_string();
+                Task::perform(
+                    run_flito_setup_job(python, script, job_dir, progress_file),
+                    Message::SetupFlitoDone,
+                )
+            }
+            Message::SetupFlitoDone(result) => {
+                self.flito_running = false;
+                self.depth_progress_file = None;
+                self.depth_progress = 0.0;
+                self.depth_stage.clear();
+                match result {
+                    Ok(msg) => {
+                        self.depth_error = None;
+                        self.status_toast = msg;
+                    }
+                    Err(err) => {
+                        let first_line = err.lines().next().unwrap_or(&err);
+                        self.depth_error = Some(err.clone());
+                        self.status_toast = format!("FLiTo setup failed: {first_line}");
+                        log::warn!("FLiTo setup error:\n{err}");
+                    }
+                }
+                Task::none()
+            }
+            Message::ClearFg3d => {
+                let mut next = (*self.scene).clone();
+                next.fg_3d = None;
+                self.scene = Arc::new(next);
+                self.scene_version += 1;
+                self.fg_ply_path = None;
+                self.params.fg_3d_enabled = false;
+                self.push_live_params();
+                self.status_toast = "Cleared 3D foreground".to_string();
+                Task::none()
+            }
+            Message::SetFg3dScale(v) => {
+                self.params.fg_3d_transform.scale = v.clamp(0.1, 3.0);
+                self.push_live_params();
+                Task::none()
+            }
+            Message::SetFg3dOffsetX(v) => {
+                self.params.fg_3d_transform.offset[0] = v.clamp(-2.0, 2.0);
+                self.push_live_params();
+                Task::none()
+            }
+            Message::SetFg3dOffsetY(v) => {
+                self.params.fg_3d_transform.offset[1] = v.clamp(-2.0, 2.0);
+                self.push_live_params();
+                Task::none()
+            }
+            Message::SetFg3dOffsetZ(v) => {
+                self.params.fg_3d_transform.offset[2] = v.clamp(-1.0, 1.5);
+                self.push_live_params();
+                Task::none()
+            }
+            Message::SetFg3dYaw(v) => {
+                self.params.fg_3d_transform.yaw_deg = v.clamp(-180.0, 180.0);
+                self.push_live_params();
+                Task::none()
+            }
+            Message::SetFg3dPitch(v) => {
+                self.params.fg_3d_transform.pitch_deg = v.clamp(-90.0, 90.0);
+                self.push_live_params();
+                Task::none()
+            }
+            Message::ResetFg3dTransform => {
+                self.params.fg_3d_transform = Foreground3dTransform::default();
+                self.push_live_params();
                 Task::none()
             }
 
@@ -1957,6 +2199,7 @@ impl Pr2App {
                     layers,
                     estimated_fov_deg: None,
                     ai_backfill,
+                    fg_3d: None,
                 });
                 self.scene_version += 1;
                 self.rebuild_2d_handle();
@@ -2168,6 +2411,7 @@ impl Pr2App {
                             )],
                             estimated_fov_deg: None,
                             ai_backfill: None,
+                            fg_3d: None,
                         })
                     },
                     move |result| Message::StudioImageReady {
@@ -2335,7 +2579,11 @@ impl Pr2App {
                 _ => None,
             }
         });
-        let tick = if self.depth_pro2_running || self.inpaint_running || self.downloading_model.is_some() {
+        let tick = if self.depth_pro2_running
+            || self.inpaint_running
+            || self.flito_running
+            || self.downloading_model.is_some()
+        {
             iced::time::every(Duration::from_millis(80)).map(Message::Tick)
         } else if frames_active {
             // Lock redraws directly to macOS DisplayLink / Metal VSync.
@@ -2716,7 +2964,7 @@ impl Pr2App {
             overlay = overlay.push(Space::new().height(Length::Fill));
         }
 
-        if self.depth_pro2_running || self.inpaint_running {
+        if self.depth_pro2_running || self.inpaint_running || self.flito_running {
             const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
             let spin = SPIN[self.spinner_frame % SPIN.len()];
             let elapsed = self
@@ -3056,6 +3304,124 @@ impl Pr2App {
         ]
         .spacing(10);
 
+        let mut fg3d_body = column![
+            button(
+                text(if self.flito_running {
+                    "Running FLiTo Hybrid…"
+                } else {
+                    "Run FLiTo Hybrid"
+                })
+                .size(11),
+            )
+            .on_press_maybe(
+                (!self.flito_running && !self.depth_pro2_running && !self.inpaint_running)
+                    .then_some(Message::GenerateFlitoFg),
+            )
+            .width(Length::Fill)
+            .padding([6, 10])
+            .style(theme::accent_button),
+            row![
+                tip_pill(
+                    "3D Foreground",
+                    self.params.fg_3d_enabled,
+                    Message::ToggleFg3d,
+                    "Composite a true 3DGS .ply foreground object over the 2.5D background.",
+                ),
+                button(text("Import .ply").size(10))
+                    .on_press(Message::ImportFgPly)
+                    .padding([5, 9])
+                    .style(theme::glass_button),
+                button(text("Setup FLiTo").size(10))
+                    .on_press_maybe(
+                        (!self.flito_running && !self.depth_pro2_running && !self.inpaint_running)
+                            .then_some(Message::SetupFlito),
+                    )
+                    .padding([5, 9])
+                    .style(theme::glass_button),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8);
+
+        if let Some(ref fg) = self.scene.fg_3d {
+            let t = self.params.fg_3d_transform;
+            fg3d_body = fg3d_body
+                .push(
+                    row![
+                        text(format!("{} · {} splats", fg.name, fg.splats.len()))
+                            .size(10)
+                            .color(theme::TEXT_SECONDARY)
+                            .width(Length::Fill),
+                        button(text("Clear").size(10))
+                            .on_press(Message::ClearFg3d)
+                            .padding([3, 8])
+                            .style(theme::glass_button),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .push(thin_slider(
+                    "Scale",
+                    format!("{:.2}", t.scale),
+                    0.1..=2.5,
+                    t.scale,
+                    0.02,
+                    Message::SetFg3dScale,
+                ))
+                .push(thin_slider(
+                    "Depth (Z)",
+                    format!("{:+.2}", t.offset[2]),
+                    -1.0..=1.5,
+                    t.offset[2],
+                    0.02,
+                    Message::SetFg3dOffsetZ,
+                ))
+                .push(thin_slider(
+                    "Offset X",
+                    format!("{:+.2}", t.offset[0]),
+                    -2.0..=2.0,
+                    t.offset[0],
+                    0.02,
+                    Message::SetFg3dOffsetX,
+                ))
+                .push(thin_slider(
+                    "Offset Y",
+                    format!("{:+.2}", t.offset[1]),
+                    -2.0..=2.0,
+                    t.offset[1],
+                    0.02,
+                    Message::SetFg3dOffsetY,
+                ))
+                .push(thin_slider(
+                    "Yaw",
+                    format!("{:+.0}°", t.yaw_deg),
+                    -180.0..=180.0,
+                    t.yaw_deg,
+                    1.0,
+                    Message::SetFg3dYaw,
+                ))
+                .push(thin_slider(
+                    "Pitch",
+                    format!("{:+.0}°", t.pitch_deg),
+                    -90.0..=90.0,
+                    t.pitch_deg,
+                    1.0,
+                    Message::SetFg3dPitch,
+                ))
+                .push(
+                    button(text("Reset Transform").size(10))
+                        .on_press(Message::ResetFg3dTransform)
+                        .padding([4, 9])
+                        .style(theme::glass_button),
+                );
+        } else {
+            fg3d_body = fg3d_body.push(
+                text("Load any 3DGS .ply (e.g. FLiTo export) to composite a true 3D foreground over the 2.5D background.")
+                    .size(10)
+                    .color(theme::TEXT_MUTED),
+            );
+        }
+
         let content = scrollable(
             column![
                 text("ADJUST").size(10).color(theme::TEXT_MUTED),
@@ -3063,6 +3429,7 @@ impl Pr2App {
                 collapsible_section("3D & CAMERA", self.sec_camera, InspectorSection::Camera, camera_body.into()),
                 collapsible_section("RENDERING & INFILL", self.sec_infill, InspectorSection::Infill, infill_body.into()),
                 collapsible_section("SCREEN-SPACE DOF", self.sec_dof, InspectorSection::Dof, dof_body.into()),
+                collapsible_section("HYBRID 2-LAYER (3DGS FG)", self.sec_fg3d, InspectorSection::Fg3d, fg3d_body.into()),
                 container(Space::new().height(1)).width(Length::Fill).style(theme::hairline),
                 text(&self.status_toast).size(11).color(theme::TEXT_SECONDARY),
                 text("Keys: 1-3 Tech · P Persp/Ortho · V Mode · R Reset").size(10).color(theme::TEXT_MUTED),
@@ -4563,6 +4930,115 @@ fn find_inpaint_runner() -> Option<(PathBuf, PathBuf)> {
     find_python_runner("scripts/inpaint_backfill.py")
 }
 
+fn find_flito_runner() -> Option<(PathBuf, PathBuf)> {
+    if let Some(pair) = find_python_runner("scripts/flito_fg_export.py") {
+        return Some(pair);
+    }
+    let script = PathBuf::from("scripts/flito_fg_export.py");
+    if !script.is_file() {
+        return None;
+    }
+    let python = if cfg!(windows) {
+        PathBuf::from("python")
+    } else {
+        PathBuf::from("python3")
+    };
+    Some((python, script))
+}
+
+async fn run_flito_fg_job(
+    python: PathBuf,
+    script: PathBuf,
+    scene: Arc<SceneAsset>,
+    job_dir: PathBuf,
+    output_path: PathBuf,
+    progress_file: PathBuf,
+) -> Result<(PathBuf, Foreground3dAsset), String> {
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&job_dir)
+            .map_err(|e| format!("Failed to create FLiTo job dir: {e}"))?;
+        if let Some(parent) = output_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let layer = scene
+            .layers
+            .last()
+            .ok_or_else(|| "Scene has no layers to export to FLiTo.".to_string())?;
+        let input_path = job_dir.join("flito_input.png");
+        let img = image::RgbaImage::from_raw(layer.width, layer.height, layer.color_rgba.clone())
+            .ok_or_else(|| "Failed to build PNG buffer from active scene layer.".to_string())?;
+        img.save(&input_path)
+            .map_err(|e| format!("Failed to write FLiTo input image: {e}"))?;
+
+        let mut cmd = Command::new(&python);
+        cmd.arg(&script)
+            .arg("--input")
+            .arg(&input_path)
+            .arg("--output")
+            .arg(&output_path)
+            .arg("--progress")
+            .arg(&progress_file)
+            .arg("--auto-start");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to launch FLiTo sidecar script: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let msg = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(msg);
+        }
+        let asset = load_3dgs_ply(&output_path).map_err(|e| format!("{e:#}"))?;
+        Ok((output_path, asset))
+    })
+    .await
+    .map_err(|e| format!("FLiTo job panicked: {e}"))?
+}
+
+async fn run_flito_setup_job(
+    python: PathBuf,
+    script: PathBuf,
+    job_dir: PathBuf,
+    progress_file: PathBuf,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&job_dir)
+            .map_err(|e| format!("Failed to create FLiTo job dir: {e}"))?;
+        let mut cmd = Command::new(&python);
+        cmd.arg(&script)
+            .arg("--setup")
+            .arg("--progress")
+            .arg(&progress_file);
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to launch FLiTo setup script: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let msg = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(msg);
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok(if stdout.is_empty() {
+            "FLiTo setup complete. Click Run FLiTo Hybrid!".to_string()
+        } else {
+            stdout
+        })
+    })
+    .await
+    .map_err(|e| format!("FLiTo setup job panicked: {e}"))?
+}
+
 async fn run_depth_pro2_job(
     python: PathBuf,
     script: PathBuf,
@@ -4700,6 +5176,7 @@ async fn run_depth_pro2_job(
             layers: out_layers,
             estimated_fov_deg,
             ai_backfill: None,
+            fg_3d: None,
         },
         bg_paths,
         fg_paths,
