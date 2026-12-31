@@ -111,7 +111,7 @@ pub(crate) fn quad_is_valid(
 
 /// Build a high-resolution crack-free grid mesh over strictly smooth regions of `layer`.
 /// Any quad touching a cliff pixel or exceeding `MESH_CLIFF_DELTA` is subdivided 2×2
-/// with a tighter threshold (`0.014`); cliff seams are never bridged into spikes.
+/// with a tighter threshold (`0.018`); cliff seams are never bridged into spikes.
 pub fn build_surface_mesh(layer: &LayerAsset) -> (Vec<MeshVertex>, Vec<u32>) {
     build_surface_mesh_with_grid(layer, MESH_GRID_X, MESH_GRID_Y)
 }

@@ -83,23 +83,24 @@ async fn fetch_moebooru_posts(
         }
     }
 
-    let joined_tags = tag_list.join("+");
+    let joined_tags = tag_list.join(" ");
     let page_num = page.max(1);
     let lim = limit.clamp(1, 60);
 
-    let url = if use_moebooru_popular {
-        format!("{}/post/popular_recent.json?period=1w", host.base_url())
+    let (url, req) = if use_moebooru_popular {
+        let url = format!("{}/post/popular_recent.json", host.base_url());
+        let req = client.get(&url).query(&[("period", "1w")]);
+        (url, req)
     } else {
-        format!(
-            "{}/post.json?tags={}&page={}&limit={}",
-            host.base_url(),
-            joined_tags,
-            page_num,
-            lim
-        )
+        let url = format!("{}/post.json", host.base_url());
+        let req = client.get(&url).query(&[
+            ("tags", joined_tags.as_str()),
+            ("page", &page_num.to_string()),
+            ("limit", &lim.to_string()),
+        ]);
+        (url, req)
     };
-    let mut posts: Vec<ImagePost> = client
-        .get(&url)
+    let mut posts: Vec<ImagePost> = req
         .send()
         .await
         .with_context(|| format!("Request failed: {url}"))?

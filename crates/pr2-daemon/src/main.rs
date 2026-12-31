@@ -403,20 +403,34 @@ fn run_daemon(args: CliArgs) -> Result<()> {
                 DaemonCommand::GetStatus => {
                     if let Some(rtx) = reply {
                         let ps = host.query_power_state();
+                        let power_paused = matches!(
+                            ps,
+                            PowerState::Occluded | PowerState::FullscreenApp | PowerState::Sleeping
+                        );
+                        let is_paused = manual_pause || power_paused;
+                        let is_uncapped = params.target_fps >= 9999;
+                        let base_fps = if params.target_fps == 0 {
+                            host.max_refresh_rate()
+                        } else {
+                            params.target_fps
+                        };
+                        let active_fps = if is_paused {
+                            0.0
+                        } else if ps == PowerState::LowPower && !is_uncapped {
+                            base_fps.min(15) as f32
+                        } else {
+                            base_fps as f32
+                        };
                         let _ = rtx.send(DaemonStatus {
                             running: true,
-                            paused: manual_pause || ps != PowerState::Active,
+                            paused: is_paused,
                             pause_reason: if manual_pause {
                                 "manual".to_string()
                             } else {
                                 ps.as_str().to_string()
                             },
                             tech: params.tech,
-                            active_fps: if manual_pause || ps != PowerState::Active {
-                                0.0
-                            } else {
-                                params.target_fps as f32
-                            },
+                            active_fps,
                             splat_count: renderer.total_splats,
                             scene_name: renderer.scene_name.clone(),
                         });

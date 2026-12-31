@@ -183,6 +183,7 @@ enum Message {
         host: ImageSource,
         page: u32,
         append: bool,
+        generation: u64,
         result: Result<Vec<ImagePost>, String>,
     },
     ThumbLoaded {
@@ -216,7 +217,7 @@ enum Message {
     ToggleFavorite(ImagePost),
     SaveOriginal(ImagePost),
     SaveOriginalDone(Result<String, String>),
-    SearchByTag(String),
+    SearchByTag(ImageSource, String),
     SelectStudioVariant(String),
     OpenPostInStudio(ImagePost),
     StudioImageReady {
@@ -285,6 +286,7 @@ struct Pr2App {
     posts: Vec<ImagePost>,
     current_host: ImageSource,
     current_page: u32,
+    fetch_generation: u64,
     loading_posts: bool,
     source_error: Option<String>,
     grid_zoom: f32,  // 3.0..=7.0 columns
@@ -383,26 +385,36 @@ fn snapshot_scene_for_history(
     let mut saved_bg = None;
     let mut saved_fg = None;
 
-    if let (Some((bc, bd)), true) = (bg_paths, scene.layers.len() >= 2 || fg_paths.is_none()) {
-        let out_c = dir.join("bg_color.png");
-        let out_d = dir.join("bg_depth.png");
-        let _ = std::fs::copy(bc, &out_c);
-        let _ = std::fs::copy(bd, &out_d);
-        if out_c.is_file() && out_d.is_file() {
-            saved_bg = Some((out_c, out_d));
+    let include_bg = scene.layers.len() >= 2 || fg_paths.is_none();
+    if include_bg {
+        if let Some((bc, bd)) = bg_paths {
+            let out_c = dir.join("bg_color.png");
+            let out_d = dir.join("bg_depth.png");
+            let _ = std::fs::copy(bc, &out_c);
+            let _ = std::fs::copy(bd, &out_d);
+            if out_c.is_file() && out_d.is_file() {
+                saved_bg = Some((out_c, out_d));
+            }
         }
-    } else if let Some(l0) = scene.layers.first() {
-        let out_c = dir.join("bg_color.png");
-        let out_d = dir.join("bg_depth.png");
-        if let Some(img) = image::RgbaImage::from_raw(l0.width, l0.height, l0.color_rgba.clone()) {
-            img.save(&out_c)?;
-        }
-        if let Some(dimg) =
-            image::RgbaImage::from_raw(l0.width, l0.height, l0.depth_rg16.clone())
+        if saved_bg.is_none()
+            && let Some(l0) = scene.layers.first()
         {
-            dimg.save(&out_d)?;
+            let out_c = dir.join("bg_color.png");
+            let out_d = dir.join("bg_depth.png");
+            if let Some(img) =
+                image::RgbaImage::from_raw(l0.width, l0.height, l0.color_rgba.clone())
+            {
+                img.save(&out_c)?;
+            }
+            if let Some(dimg) =
+                image::RgbaImage::from_raw(l0.width, l0.height, l0.depth_rg16.clone())
+            {
+                dimg.save(&out_d)?;
+            }
+            if out_c.is_file() && out_d.is_file() {
+                saved_bg = Some((out_c, out_d));
+            }
         }
-        saved_bg = Some((out_c, out_d));
     }
 
     if let Some((fc, fd)) = fg_paths {
@@ -412,6 +424,25 @@ fn snapshot_scene_for_history(
         let _ = std::fs::copy(fd, &out_d);
         if out_c.is_file() && out_d.is_file() {
             saved_fg = Some((out_c, out_d));
+        }
+    }
+    if saved_bg.is_none() && saved_fg.is_none()
+        && let Some(l0) = scene.layers.first()
+    {
+        let out_c = dir.join("bg_color.png");
+        let out_d = dir.join("bg_depth.png");
+        if let Some(img) =
+            image::RgbaImage::from_raw(l0.width, l0.height, l0.color_rgba.clone())
+        {
+            img.save(&out_c)?;
+        }
+        if let Some(dimg) =
+            image::RgbaImage::from_raw(l0.width, l0.height, l0.depth_rg16.clone())
+        {
+            dimg.save(&out_d)?;
+        }
+        if out_c.is_file() && out_d.is_file() {
+            saved_bg = Some((out_c, out_d));
         }
     }
 
@@ -499,10 +530,12 @@ impl Pr2App {
             .first()
             .map(|l| img::Handle::from_rgba(l.width, l.height, l.color_rgba.clone()));
         let (bg_paths, fg_paths) = default_demo_paths();
+        let layer_n = scene.layers.len();
         let summary = format!(
-            "{} · {} layers · {}×{}",
+            "{} · {} {} · {}×{}",
             scene.name,
-            scene.layers.len(),
+            layer_n,
+            if layer_n == 1 { "layer" } else { "layers" },
             scene.layers.first().map(|l| l.width).unwrap_or(0),
             scene.layers.first().map(|l| l.height).unwrap_or(0),
         );
@@ -562,6 +595,7 @@ impl Pr2App {
                 posts: Vec::new(),
                 current_host: ImageSource::Yandere,
                 current_page: 1,
+                fetch_generation: 0,
                 loading_posts: false,
                 source_error: None,
                 grid_zoom: 4.5,
@@ -617,6 +651,10 @@ impl Pr2App {
         }
         let Some((python, script)) = find_inpaint_runner() else {
             let msg = "Inpaint runner not found (.venv & scripts/inpaint_backfill.py)".to_string();
+            if self.scene.ai_backfill.is_none() {
+                self.params.ai_infill = false;
+                self.push_live_params();
+            }
             self.depth_error = Some(msg.clone());
             self.status_toast = msg;
             return Task::none();
@@ -630,6 +668,10 @@ impl Pr2App {
             .cloned()
         else {
             let msg = "Generate Depth Pro 2 first before running AI inpainting.".to_string();
+            if self.scene.ai_backfill.is_none() {
+                self.params.ai_infill = false;
+                self.push_live_params();
+            }
             self.depth_error = Some(msg.clone());
             self.status_toast = msg;
             return Task::none();
@@ -698,11 +740,12 @@ impl Pr2App {
         let previous_host = self.current_host;
         let host_changed = previous_host != host;
         if host_changed {
+            self.tag_suggestions.clear();
             let prev_caps = previous_host.capabilities();
             let new_caps = host.capabilities();
-            if !new_caps.supports_search && !new_caps.query_presets.is_empty() {
-                self.search_query.clear();
-            } else if !prev_caps.supports_search && new_caps.supports_search {
+            if (!new_caps.supports_search && !new_caps.query_presets.is_empty())
+                || (!prev_caps.supports_search && new_caps.supports_search)
+            {
                 self.search_query.clear();
             }
         }
@@ -710,6 +753,8 @@ impl Pr2App {
         self.source_error = None;
         self.current_host = host;
         self.current_page = page;
+        self.fetch_generation = self.fetch_generation.wrapping_add(1);
+        let generation = self.fetch_generation;
         let query = self.search_query.clone();
         let filter = self.filter.clone();
         let fetch_task = Task::perform(
@@ -722,6 +767,7 @@ impl Pr2App {
                 host,
                 page,
                 append,
+                generation,
                 result,
             },
         );
@@ -784,12 +830,20 @@ impl Pr2App {
             }
         }
 
-        let cmd = if self.bg_paths.is_some() || self.fg_paths.is_some() {
+        let bg_pair = self.bg_paths.clone().or_else(|| {
+            snap.as_ref()
+                .and_then(|s| s.bg_color.clone().zip(s.bg_depth.clone()))
+        });
+        let fg_pair = self.fg_paths.clone().or_else(|| {
+            snap.as_ref()
+                .and_then(|s| s.fg_color.clone().zip(s.fg_depth.clone()))
+        });
+        let cmd = if bg_pair.is_some() || fg_pair.is_some() {
             DaemonCommand::SetScenePair {
-                bg_color: self.bg_paths.as_ref().map(|(c, _)| c.clone()),
-                bg_depth: self.bg_paths.as_ref().map(|(_, d)| d.clone()),
-                fg_color: self.fg_paths.as_ref().map(|(c, _)| c.clone()),
-                fg_depth: self.fg_paths.as_ref().map(|(_, d)| d.clone()),
+                bg_color: bg_pair.as_ref().map(|(c, _)| c.clone()),
+                bg_depth: bg_pair.as_ref().map(|(_, d)| d.clone()),
+                fg_color: fg_pair.as_ref().map(|(c, _)| c.clone()),
+                fg_depth: fg_pair.as_ref().map(|(_, d)| d.clone()),
                 ai_color: snap.as_ref().and_then(|s| s.ai_color.clone()),
                 ai_depth: snap.as_ref().and_then(|s| s.ai_depth.clone()),
                 encoding: DepthEncoding::Auto,
@@ -815,7 +869,7 @@ impl Pr2App {
         }
         if spawned {
             Task::perform(
-                query_daemon_status_after_spawn(),
+                sync_and_query_daemon_after_spawn(cmd),
                 Message::DaemonStatusUpdated,
             )
         } else {
@@ -828,6 +882,9 @@ impl Pr2App {
             Message::Navigate(page) => {
                 self.nav = page;
                 self.selected_post = None;
+                self.selected_studio_url = None;
+                self.drag_button = None;
+                self.held_keys.clear();
                 match page {
                     NavPage::Studio => Task::none(),
                     NavPage::Favorites => {
@@ -943,8 +1000,9 @@ impl Pr2App {
                                 .filter(|l| l.height > 0)
                                 .map(|l| l.width as f32 / l.height as f32)
                                 .unwrap_or(16.0 / 9.0);
-                            let nx = (pt.x / win_w) - 0.5;
-                            let ny = (pt.y / win_h) - 0.5;
+                            let zoom = self.params.zoom.max(0.2);
+                            let nx = ((pt.x / win_w) - 0.5) / zoom;
+                            let ny = ((pt.y / win_h) - 0.5) / zoom;
                             let (u, v) = if canvas_aspect > tex_aspect {
                                 (0.5 + nx, 0.5 + ny * (tex_aspect / canvas_aspect))
                             } else {
@@ -1049,6 +1107,7 @@ impl Pr2App {
                     Key::Named(Named::Escape) => {
                         if self.selected_post.is_some() {
                             self.selected_post = None;
+                            self.selected_studio_url = None;
                         } else if !self.hud_visible {
                             self.hud_visible = true;
                         }
@@ -1069,6 +1128,9 @@ impl Pr2App {
                     Key::Character(ref c) if self.selected_post.is_some() && c.eq_ignore_ascii_case("f") => {
                         let p = self.selected_post.clone().unwrap();
                         self.update(Message::ToggleFavorite(p))
+                    }
+                    Key::Character(ref c) if self.selected_post.is_some() && c.eq_ignore_ascii_case("i") => {
+                        self.update(Message::ToggleInfoPanel)
                     }
                     Key::Character(ref c) if self.nav == NavPage::Studio => {
                         match c.to_ascii_lowercase().as_str() {
@@ -1225,7 +1287,7 @@ impl Pr2App {
                 self.bg_paths = bg;
                 self.fg_paths = fg;
                 self.depth_error = None;
-                self.status_toast = "Loaded Coastal Overlook (16:9 anime demo)".to_string();
+                self.status_toast = format!("Loaded {}", self.scene.name);
                 let _ = send_ipc_command(&DaemonCommand::SetDemoScene {
                     params: self.params,
                 });
@@ -1406,7 +1468,9 @@ impl Pr2App {
                 let model_ret = model_id.clone();
                 Task::perform(
                     async move {
-                        let out = tokio::process::Command::new(&python)
+                        let mut cmd = tokio::process::Command::new(&python);
+                        hide_console_window(&mut cmd);
+                        let out = cmd
                             .env("PYTORCH_ENABLE_MPS_FALLBACK", "1")
                             .arg(&script)
                             .arg("--download-only")
@@ -1515,6 +1579,10 @@ impl Pr2App {
                         );
                     }
                     Err(e) => {
+                        if self.scene.ai_backfill.is_none() {
+                            self.params.ai_infill = false;
+                            self.push_live_params();
+                        }
                         self.depth_error = Some(e.clone());
                         self.status_toast = format!("AI Inpaint failed: {e}");
                     }
@@ -1549,7 +1617,9 @@ impl Pr2App {
                 let model_ret = model_id.clone();
                 Task::perform(
                     async move {
-                        let out = tokio::process::Command::new(&python)
+                        let mut cmd = tokio::process::Command::new(&python);
+                        hide_console_window(&mut cmd);
+                        let out = cmd
                             .arg(&script)
                             .arg("--download-only")
                             .arg("--model")
@@ -1712,6 +1782,9 @@ impl Pr2App {
                 self.fetch_source_task(host, 1, false)
             }
             Message::LoadMore => {
+                if self.loading_posts {
+                    return Task::none();
+                }
                 let host = self.current_host;
                 let next_page = self.current_page + 1;
                 self.fetch_source_task(host, next_page, true)
@@ -1788,12 +1861,13 @@ impl Pr2App {
                 host,
                 page,
                 append,
+                generation,
                 result,
             } => {
-                self.loading_posts = false;
-                if host != self.current_host {
+                if generation != self.fetch_generation || host != self.current_host {
                     return Task::none();
                 }
+                self.loading_posts = false;
                 match result {
                     Ok(new_posts) => {
                         let thumb_task = self.spawn_thumb_tasks(&new_posts);
@@ -1819,7 +1893,9 @@ impl Pr2App {
                 Task::none()
             }
             Message::TagSummaryLoaded { host, tags } => {
-                if !tags.is_empty() {
+                if tags.is_empty() {
+                    self.tag_sync_started.remove(host.slug());
+                } else {
                     let _ = self.storage.replace_tags(host, &tags);
                 }
                 Task::none()
@@ -1964,7 +2040,13 @@ impl Pr2App {
                 Task::none()
             }
             Message::FullImageLoaded { key, bytes } => {
-                self.loading_full = false;
+                if self
+                    .selected_post
+                    .as_ref()
+                    .is_none_or(|p| p.cache_key() == key)
+                {
+                    self.loading_full = false;
+                }
                 if let Some(data) = bytes {
                     self.full_images
                         .insert(key.clone(), img::Handle::from_bytes(data.clone()));
@@ -1983,7 +2065,11 @@ impl Pr2App {
                     .rsplit('.')
                     .next()
                     .and_then(|e| e.split('?').next())
-                    .filter(|e| e.len() <= 4)
+                    .filter(|e| {
+                        !e.is_empty()
+                            && e.len() <= 4
+                            && e.bytes().all(|b| b.is_ascii_alphanumeric())
+                    })
                     .unwrap_or("png");
                 let Some(dest) = rfd::FileDialog::new()
                     .set_file_name(format!("{}_{}.{}", post.host.slug(), post.id, ext))
@@ -2010,10 +2096,15 @@ impl Pr2App {
                 }
                 Task::none()
             }
-            Message::SearchByTag(tag) => {
+            Message::SearchByTag(host, tag) => {
+                if !host.capabilities().supports_search {
+                    return Task::none();
+                }
+                self.current_host = host;
                 self.search_query = tag.clone();
                 self.selected_post = None;
-                let host = self.current_host;
+                self.selected_studio_url = None;
+                self.tag_suggestions.clear();
                 self.storage.record_search(host, &tag);
                 self.search_history = self.storage.list_search_history(24);
                 self.nav = NavPage::Board(host);
@@ -2554,7 +2645,12 @@ impl Pr2App {
                     column![
                         text(&self.scene.name).size(12).color(Color::WHITE),
                         text(if self.scene.has_real_depth() {
-                            format!("{} layer · Depth Pro 2", self.scene.layers.len())
+                            let n = self.scene.layers.len();
+                            format!(
+                                "{} {} · Depth Pro 2",
+                                n,
+                                if n == 1 { "layer" } else { "layers" }
+                            )
                         } else {
                             "2D Flat (no depth)".to_string()
                         })
@@ -3258,7 +3354,7 @@ impl Pr2App {
             grid_col = grid_col.push(
                 container(
                     button(text(if self.loading_posts { "Loading..." } else { "Load More" }).size(12))
-                        .on_press(Message::LoadMore)
+                        .on_press_maybe((!self.loading_posts).then_some(Message::LoadMore))
                         .padding([8, 22])
                         .style(theme::glass_button),
                 )
@@ -3766,7 +3862,7 @@ impl Pr2App {
                     if post_caps.supports_search {
                         r = r.push(
                             button(text(t.clone()).size(11))
-                                .on_press(Message::SearchByTag(t.clone()))
+                                .on_press(Message::SearchByTag(post.host, t.clone()))
                                 .padding([4, 10])
                                 .style(theme::tag_chip),
                         );
@@ -4393,14 +4489,32 @@ async fn query_daemon_status() -> Option<DaemonStatus> {
     serde_json::from_str(resp.trim()).ok()
 }
 
-async fn query_daemon_status_after_spawn() -> Option<DaemonStatus> {
-    for _ in 0..10 {
+async fn sync_and_query_daemon_after_spawn(cmd: DaemonCommand) -> Option<DaemonStatus> {
+    let mut synced = false;
+    for _ in 0..15 {
         tokio::time::sleep(Duration::from_millis(150)).await;
-        if let Some(status) = query_daemon_status().await {
+        if !synced && send_ipc_command(&cmd).is_ok() {
+            synced = true;
+        }
+        if synced
+            && let Some(status) = query_daemon_status().await
+        {
             return Some(status);
         }
     }
     None
+}
+
+fn hide_console_window(cmd: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
 }
 
 fn find_python_runner(script_rel: &str) -> Option<(PathBuf, PathBuf)> {
@@ -4487,6 +4601,7 @@ async fn run_depth_pro2_job(
     .await??;
 
     let mut cmd = tokio::process::Command::new(&python);
+    hide_console_window(&mut cmd);
     cmd.env("PYTORCH_ENABLE_MPS_FALLBACK", "1")
         .arg(&script)
         .arg("--model")
@@ -4619,7 +4734,9 @@ async fn run_inpaint_job(
 
     let out_color = job_dir.join("ai_color.png");
     let out_depth = job_dir.join("ai_depth.png");
-    let output = tokio::process::Command::new(&python)
+    let mut cmd = tokio::process::Command::new(&python);
+    hide_console_window(&mut cmd);
+    let output = cmd
         .arg(&script)
         .arg("--model")
         .arg(&model_id)

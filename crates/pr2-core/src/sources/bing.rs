@@ -125,11 +125,13 @@ async fn fetch_bing_posts(request: SourceRequest<'_>) -> Result<Vec<ImagePost>> 
     let home_html = fetch_cached(&home_url, "Bing Wallpaper").await?;
 
     let mut collected: Vec<ImagePost> = Vec::new();
+    let mut seen_ids: HashSet<u64> = HashSet::new();
     let mut blocks_fetched = 0usize;
 
     filter_bing_block(
         parse_cards(&home_html, parsed.edition),
         filter,
+        &mut seen_ids,
         &mut collected,
     );
     blocks_fetched += 1;
@@ -154,7 +156,12 @@ async fn fetch_bing_posts(request: SourceRequest<'_>) -> Result<Vec<ImagePost>> 
             }
             let url = format!("{base}/archive/{}/{}", parsed.edition, month);
             let html = fetch_cached(&url, "Bing Wallpaper").await?;
-            filter_bing_block(parse_cards(&html, parsed.edition), filter, &mut collected);
+            filter_bing_block(
+                parse_cards(&html, parsed.edition),
+                filter,
+                &mut seen_ids,
+                &mut collected,
+            );
             blocks_fetched += 1;
         }
     }
@@ -165,10 +172,11 @@ async fn fetch_bing_posts(request: SourceRequest<'_>) -> Result<Vec<ImagePost>> 
 fn filter_bing_block(
     posts: Vec<ImagePost>,
     filter: &crate::sources::PostFilter,
+    seen_ids: &mut HashSet<u64>,
     out: &mut Vec<ImagePost>,
 ) {
     for post in posts {
-        if filter.matches(&post) {
+        if seen_ids.insert(post.id) && filter.matches(&post) {
             out.push(post);
         }
     }

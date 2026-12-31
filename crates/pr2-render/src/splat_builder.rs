@@ -603,8 +603,12 @@ impl<'a> BuildCtx<'a> {
                 }
                 if depth_grid[idx] - d_min > 0.045 {
                     hole_mask[idx] = true;
-                    valid[idx] = false;
                 }
+            }
+        }
+        for i in 0..n {
+            if hole_mask[i] {
+                valid[i] = false;
             }
         }
 
@@ -615,7 +619,7 @@ impl<'a> BuildCtx<'a> {
         let step_x = (self.w as f32) / (gw as f32);
         let step_y = (self.h as f32) / (gh as f32);
 
-        for ring in 0..6 {
+        for _ring in 0..6 {
             let mut changed = false;
             for gy in 0..gh {
                 for gx in 0..gw {
@@ -671,13 +675,10 @@ impl<'a> BuildCtx<'a> {
                     }
                 }
             }
-            valid = next_valid.clone();
-            color_grid = next_color.clone();
-            depth_grid = next_depth.clone();
+            valid.clone_from(&next_valid);
+            color_grid.clone_from(&next_color);
+            depth_grid.clone_from(&next_depth);
             if !changed {
-                break;
-            }
-            if ring == 5 {
                 break;
             }
         }

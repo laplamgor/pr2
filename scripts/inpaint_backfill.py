@@ -30,7 +30,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:False")
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 
 MODELS = {
@@ -515,9 +515,13 @@ def main() -> None:
         parser.error("Provide --color, --depth, --out-color, and --out-depth")
 
     write_progress(args.progress_file, 15, "Loading source image & depth...")
-    rgba = np.array(Image.open(args.color).convert("RGBA"))
+    color_img = Image.open(args.color)
+    ImageOps.exif_transpose(color_img, in_place=True)
+    rgba = np.array(color_img.convert("RGBA"))
     rgb = rgba[..., :3]
     depth = decode_rg16_depth(args.depth)
+    if depth.shape[:2] != rgb.shape[:2]:
+        depth = cv2.resize(depth, (rgb.shape[1], rgb.shape[0]), interpolation=cv2.INTER_LINEAR)
 
     write_progress(args.progress_file, 30, "Detecting occlusion silhouettes...")
     mask_full, bg_depth_full = build_occlusion_mask(rgba, depth)
@@ -564,10 +568,13 @@ def main() -> None:
             0.0,
             255.0,
         ).astype(np.uint8)
-        out_rgba = np.concatenate([composed_rgb, rgba[..., 3:4]], axis=-1)
+        hole_bool = mask_full > 127
+        # Ensure inpainted hole regions (including originally transparent cutouts)
+        # are opaque in the backfill plate so the renderer does not discard them.
+        out_alpha = np.where(hole_bool, 255, rgba[..., 3]).astype(np.uint8)[..., None]
+        out_rgba = np.concatenate([composed_rgb, out_alpha], axis=-1)
 
         # Keep the entire backfill plate cleanly behind the front layer.
-        hole_bool = mask_full > 127
         out_depth = np.clip(depth - 0.008, 0.0, 1.0)
         out_depth[hole_bool] = np.clip(
             np.minimum(bg_depth_full[hole_bool], depth[hole_bool] - 0.02),

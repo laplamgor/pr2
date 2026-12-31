@@ -671,7 +671,7 @@ pub fn build_demo_scene() -> SceneAsset {
     build_procedural_demo_scene()
 }
 
-/// Fallback procedural 2-layer anime sunset/shrine scene.
+/// Fallback procedural single-layer anime sunset/shrine scene.
 pub fn build_procedural_demo_scene() -> SceneAsset {
     let w: u32 = 640;
     let h: u32 = 360;

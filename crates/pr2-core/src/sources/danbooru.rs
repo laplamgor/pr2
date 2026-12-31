@@ -181,18 +181,17 @@ async fn fetch_danbooru_posts(request: SourceRequest<'_>) -> Result<Vec<ImagePos
         }
     }
 
-    let joined_tags = tag_list.join("+");
+    let joined_tags = tag_list.join(" ");
     let page_num = page.max(1);
     let lim = limit.clamp(1, 60);
-    let url = format!(
-        "{}/posts.json?tags={}&page={}&limit={}",
-        ImageSource::Danbooru.base_url(),
-        joined_tags,
-        page_num,
-        lim
-    );
+    let url = format!("{}/posts.json", ImageSource::Danbooru.base_url());
     let raw: Vec<DanbooruRawPost> = client
         .get(&url)
+        .query(&[
+            ("tags", joined_tags.as_str()),
+            ("page", &page_num.to_string()),
+            ("limit", &lim.to_string()),
+        ])
         .send()
         .await
         .with_context(|| format!("Request failed: {url}"))?
@@ -234,11 +233,14 @@ async fn fetch_danbooru_autocomplete(prefix: &str) -> Result<Vec<(String, u8)>> 
     if clean.len() < 2 {
         return Ok(Vec::new());
     }
-    let url = format!(
-        "https://danbooru.donmai.us/autocomplete.json?search[query]={clean}&search[type]=tag_query&limit=10"
-    );
+    let url = format!("{}/autocomplete.json", ImageSource::Danbooru.base_url());
     let items: Vec<Item> = shared_http_client()
         .get(&url)
+        .query(&[
+            ("search[query]", clean),
+            ("search[type]", "tag_query"),
+            ("limit", "10"),
+        ])
         .send()
         .await?
         .error_for_status()?

@@ -96,20 +96,23 @@ def _foreground_edge_bleed(value: np.ndarray, alpha: np.ndarray, bleed: int = 5)
     med = cv2.medianBlur(v_u16, 3).astype(np.float32) / 65535.0
     out = np.where(sprite, med, 0.0)
 
-    # Nearest foreground depth propagation outward across the bleed band.
+    # Nearest foreground depth propagation outward across the bleed band
+    # (padded with zeros so opposite borders never wrap into each other).
     cur = out.copy()
     mask = sprite.copy()
     for _ in range(bleed):
-        prev = cur
-        prev_mask = mask
-        best_val = prev.copy()
-        best_mask = prev_mask.copy()
+        prev = np.pad(cur, 1, mode="constant", constant_values=0.0)
+        prev_mask = np.pad(mask, 1, mode="constant", constant_values=False)
+        best_val = cur.copy()
+        best_mask = mask.copy()
         for dy in (-1, 0, 1):
+            y0 = 1 - dy
             for dx in (-1, 0, 1):
                 if dx == 0 and dy == 0:
                     continue
-                shifted_v = np.roll(np.roll(prev, dy, axis=0), dx, axis=1)
-                shifted_m = np.roll(np.roll(prev_mask, dy, axis=0), dx, axis=1)
+                x0 = 1 - dx
+                shifted_v = prev[y0 : y0 + h, x0 : x0 + w]
+                shifted_m = prev_mask[y0 : y0 + h, x0 : x0 + w]
                 take = (~best_mask) & shifted_m
                 best_val = np.where(take, shifted_v, best_val)
                 best_mask = best_mask | shifted_m
@@ -153,12 +156,12 @@ def depth_to_disparity_norm(
     return np.clip(mapped, 0.0, 1.0)
 
 
-def encode_rg16_bgr(norm_depth: np.ndarray) -> np.ndarray:
+def encode_rg16_rgb(norm_depth: np.ndarray) -> np.ndarray:
     v16 = np.rint(np.clip(norm_depth, 0.0, 1.0) * 65535.0).astype(np.uint16)
     r = (v16 >> 8).astype(np.uint8)
     g = (v16 & 0xFF).astype(np.uint8)
     b = np.zeros_like(r)
-    return np.stack([b, g, r], axis=-1)
+    return np.stack([r, g, b], axis=-1)
 
 
 def _write_progress(progress_file: Optional[Path], pct: int, stage: str) -> None:
@@ -250,12 +253,12 @@ def infer_and_save(
         gamma=gamma,
     )
     out_depth_path.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(out_depth_path), encode_rg16_bgr(norm))
+    Image.fromarray(encode_rg16_rgb(norm), mode="RGB").save(out_depth_path)
 
     if viz_path is not None:
         viz_path.parent.mkdir(parents=True, exist_ok=True)
         gray = np.clip(np.rint(norm * 255.0), 0, 255).astype(np.uint8)
-        cv2.imwrite(str(viz_path), gray)
+        Image.fromarray(gray, mode="L").save(viz_path)
 
     print(
         f"[depth_pro_2] Saved {out_depth_path} ({infer_rgb.shape[1]}x{infer_rgb.shape[0]}, "

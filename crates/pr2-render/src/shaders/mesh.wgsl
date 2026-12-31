@@ -86,7 +86,9 @@ fn fs_mesh(in: VsOut) -> @location(0) vec4<f32> {
         let d = in.raw_depth;
         rgb = vec3<f32>(d, pow(d, 1.2) * 0.85, 1.0 - d * 0.35);
     } else if (u.display_mode == 2u) {
-        let n = normalize(cross(dpdx(in.world_pos), dpdy(in.world_pos)) + vec3<f32>(0.0, 0.0, 1e-6));
+        // Screen-space Y runs top-to-bottom while world Y runs bottom-to-top, so
+        // cross(dpdy, dpdx) points outward (+Z) to match splat_project.wgsl.
+        let n = normalize(cross(dpdy(in.world_pos), dpdx(in.world_pos)) + vec3<f32>(0.0, 0.0, 1e-6));
         rgb = n * 0.5 + vec3<f32>(0.5);
     }
 

@@ -283,7 +283,7 @@ const INPAINT_PRESETS: [InpaintPreset; 5] = [
     InpaintPreset {
         id: "lama-512",
         label: "LaMa 512",
-        desc: "Fast Fourier-convolution ONNX fallback (aspect-preserved reflect pad) — lightweight non-diffusion fill",
+        desc: "Fast Fourier-convolution ONNX fallback (aspect-preserved background pad) — lightweight non-diffusion fill",
         approx_size: "~198 MB",
         speed_hint: "CPU · ~5–8 s / image",
         source: InpaintSource::OnnxPrefix("inpaint-lama-"),

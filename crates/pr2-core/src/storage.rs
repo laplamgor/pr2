@@ -548,15 +548,19 @@ impl AppStorage {
         if p.is_empty() {
             return Vec::new();
         }
-        let like_sub = format!("%{p}%");
-        let like_pre = format!("{p}%");
-        let like_word = format!("%\\_{p}%");
+        let escaped = p
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let like_sub = format!("%{escaped}%");
+        let like_pre = format!("{escaped}%");
+        let like_word = format!("%\\_{escaped}%");
         let Ok(mut stmt) = self.conn.prepare(
             "SELECT name, tag_type FROM tag_cache
-             WHERE host = ?1 AND name LIKE ?2
+             WHERE host = ?1 AND name LIKE ?2 ESCAPE '\\'
              ORDER BY
                CASE
-                 WHEN name LIKE ?3 THEN 0
+                 WHEN name LIKE ?3 ESCAPE '\\' THEN 0
                  WHEN name LIKE ?4 ESCAPE '\\' THEN 1
                  ELSE 2
                END,
